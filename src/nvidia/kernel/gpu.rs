@@ -5,7 +5,7 @@ use core::{
     ffi::c_void,
     mem,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
@@ -89,8 +89,6 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
-    // Blocks first-open for this owner after BAR1 retirement could not be confirmed.
-    bar1_recovery_required: AtomicBool,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -435,7 +433,10 @@ impl GpuLease {
         unsafe { Ok((*self.raw.as_ptr()).boot) }
     }
     pub(crate) fn bar1_recovery_required(&self) -> bool {
-        unsafe { (*self.raw.as_ptr()).bar1_recovery_required.load(Ordering::Acquire) }
+        self.pci_identity().is_ok_and(|identity| {
+            let key = pci_function_key(identity) | BAR1_RECOVERY_REQUIRED;
+            BAR1_RECOVERY_SLOTS.iter().any(|slot| slot.load(Ordering::Acquire) == key)
+        })
     }
 
     /// Returns any retained GP100 HBMPLL baseline still awaiting verified restore.
@@ -689,13 +690,20 @@ impl Drop for PowerReference {
 }
 
 impl LockedGpuRegisters {
-    #[cfg(not(nv_rs_edu_guest))]
-    pub(crate) fn mark_bar1_recovery_required(&self) {
-        unsafe {
-            (*self.registers.gpu.raw.as_ptr())
-                .bar1_recovery_required
-                .store(true, Ordering::Release);
+    pub(crate) fn reserve_bar1_recovery(&self) -> Result<Bar1RecoverySlot, i32> {
+        let key = pci_function_key(self.registers.gpu.pci_identity()?);
+        if BAR1_RECOVERY_SLOTS
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) & !BAR1_RECOVERY_REQUIRED == key)
+        {
+            return Err(-16);
         }
+        for slot in &BAR1_RECOVERY_SLOTS {
+            if slot.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return Ok(Bar1RecoverySlot(slot));
+            }
+        }
+        Err(-28)
     }
 
     /// Execute a sleepable adapter operation under a temporary PCI runtime
@@ -909,7 +917,6 @@ impl KernelGpu {
                 pci_identity: None,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
-                bar1_recovery_required: AtomicBool::new(false),
             })
         }
     }
@@ -1013,10 +1020,6 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
-            );
-            ptr::write(
-                ptr::addr_of_mut!((*storage).bar1_recovery_required),
-                self.bar1_recovery_required,
             );
         }
     }
@@ -1277,7 +1280,28 @@ const EMPTY_RETAINED_GP100: RetainedGp100Baseline = RetainedGp100Baseline {
 /// card at the same PCI BDF can never inherit another card's HBM coefficient.
 static RETAINED_GP100_BASELINES: [RetainedGp100Baseline; 32] = [EMPTY_RETAINED_GP100; 32];
 
-const fn gp100_bdf_key(id: PciIdentity) -> u64 {
+const BAR1_RECOVERY_REQUIRED: u64 = 1 << 62;
+// Reserve before programming BAR1, while the PCI function's operation mutex is held.
+// Failed retirements stay bound to the PCI address for the lifetime of the module.
+static BAR1_RECOVERY_SLOTS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
+pub(crate) struct Bar1RecoverySlot(&'static AtomicU64);
+
+impl Bar1RecoverySlot {
+    pub(crate) fn require_recovery(&self) {
+        self.0.fetch_or(BAR1_RECOVERY_REQUIRED, Ordering::Release);
+    }
+}
+
+impl Drop for Bar1RecoverySlot {
+    fn drop(&mut self) {
+        if self.0.load(Ordering::Acquire) & BAR1_RECOVERY_REQUIRED == 0 {
+            self.0.store(0, Ordering::Release);
+        }
+    }
+}
+
+const fn pci_function_key(id: PciIdentity) -> u64 {
     (1u64 << 63)
         | ((id.domain as u64) << 16)
         | ((id.bus as u64) << 8)
@@ -1286,7 +1310,7 @@ const fn gp100_bdf_key(id: PciIdentity) -> u64 {
 }
 
 fn reserve_gp100_baseline_slot(id: PciIdentity, dsn: u64, boot0: u32) -> bool {
-    let key = gp100_bdf_key(id);
+    let key = pci_function_key(id);
     for slot in RETAINED_GP100_BASELINES.iter() {
         if slot.bdf_key.load(Ordering::Acquire) == key {
             slot.dsn.store(dsn, Ordering::Release);
@@ -1313,7 +1337,7 @@ fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, bas
     if baseline == 0 {
         return true;
     }
-    let key = gp100_bdf_key(id);
+    let key = pci_function_key(id);
     for slot in RETAINED_GP100_BASELINES.iter() {
         if slot.bdf_key.load(Ordering::Acquire) == key {
             slot.dsn.store(dsn, Ordering::Release);
@@ -1345,7 +1369,7 @@ fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, bas
 /// mismatched DSN, or different silicon), the stale record is rejected and never applied to
 /// a replacement GPU.
 fn load_retained_gp100_baseline_verified(id: PciIdentity, dsn: u64, boot0: u32) -> u32 {
-    let key = gp100_bdf_key(id);
+    let key = pci_function_key(id);
     for slot in RETAINED_GP100_BASELINES.iter() {
         if slot.bdf_key.load(Ordering::Acquire) == key {
             let stored_dsn = slot.dsn.load(Ordering::Acquire);
@@ -1366,7 +1390,7 @@ fn load_retained_gp100_baseline_verified(id: PciIdentity, dsn: u64, boot0: u32) 
 }
 
 fn clear_retained_gp100_baseline(id: PciIdentity) {
-    let key = gp100_bdf_key(id);
+    let key = pci_function_key(id);
     for slot in RETAINED_GP100_BASELINES.iter() {
         if slot.bdf_key.load(Ordering::Acquire) == key {
             slot.baseline.store(0, Ordering::Release);

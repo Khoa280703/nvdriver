@@ -440,6 +440,10 @@ pub(crate) fn run(
         note(NOTE_RESULT, RESULT_INPUTS);
         return Err(-95);
     }
+    let recovery = space
+        .has_partial_directory()
+        .then(|| io.registers.reserve_bar1_recovery())
+        .transpose()?;
     // Space::map / unmap issue NV_PFB_PRI_MMU_INVALIDATE with SYS_MEMBAR_TRUE
     // (0x8000_00c5), which requires a live sysmem flush page at 0x100c10 and
     // PCI bus mastering to complete on hardware. Program our own 32-bit DMA
@@ -652,6 +656,8 @@ pub(crate) fn run(
             if let Err(status) = bar1_setup::Io::bar2_write64(&mut io, at, bar2_setup::SPARSE_PTE) {
                 cleaned = Err(status);
             }
+        } else {
+            cleaned = Err(NvStatus::INVALID_ARGUMENT);
         }
         slot += 1;
     }
@@ -664,6 +670,9 @@ pub(crate) fn run(
     }
     if cleaned.is_err() && result == RESULT_PASS {
         result = RESULT_TEARDOWN;
+    }
+    if (unbound.is_err() || cleaned.is_err()) && let Some(recovery) = &recovery {
+        recovery.require_recovery();
     }
     let mastering_quiesced = if !master_was_on {
         let rc = unsafe { nv_rs_pci_bus_master(pci, false) };
@@ -748,6 +757,10 @@ pub(crate) fn run_runtime_hold(
     if inputs.is_err() {
         return;
     }
+    let Ok(recovery) = io.registers.reserve_bar1_recovery() else {
+        io.note(NOTE_STAGE, STAGE_INPUTS | 1);
+        return;
+    };
     let init = space
         .instance_block_zero(&mut io, plan)
         .and_then(|()| space.init(&mut io, plan));
@@ -823,7 +836,7 @@ pub(crate) fn run_runtime_hold(
         space.unbound();
     } else if let Err(status) = space.retire(&mut io, plan) {
         // Block another runtime open on this owner and still revoke the BAR2 slots.
-        io.registers.mark_bar1_recovery_required();
+        recovery.require_recovery();
         io.note(NOTE_STAGE, STAGE_UNBIND | 1);
         io.note(NOTE_DESTROY, status.0);
     }
@@ -841,7 +854,7 @@ pub(crate) fn run_runtime_hold(
             .is_err();
         if failed {
             if mapped_va.is_none() || space.has_partial_directory() {
-                io.registers.mark_bar1_recovery_required();
+                recovery.require_recovery();
             }
             io.note(NOTE_STAGE, STAGE_DESTROY | 1);
         }

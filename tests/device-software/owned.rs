@@ -90,6 +90,10 @@ unsafe extern "C" fn unlock(p: *mut c_void) {
     unsafe { fixture_operation_unlock((*p.cast::<Owner>()).operation) }
 }
 unsafe fn make() -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
+    unsafe { make_on_slot(0) }
+}
+
+unsafe fn make_on_slot(slot: u32) -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
     unsafe {
         let pci = fixture_pci_create();
         let raw = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
@@ -127,7 +131,7 @@ unsafe fn make() -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
         );
         // Identical PCI tuples deliberately do not collapse distinct storage owners.
         assert_eq!(
-            gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 0, 0x1a, 0, 0, 0),
+            gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 0, 0x1a, slot, 0, 0),
             0
         );
         (raw.cast(), pci, counts)
@@ -473,29 +477,39 @@ fn factory_samples_current_boot_registers_before_allocating() {
 }
 
 #[test]
-fn bar1_recovery_required_survives_leases_and_stays_on_its_owner() {
+fn bar1_recovery_survives_owner_replacement_on_the_same_pci_function() {
     unsafe {
-        let (gpu, pci, counts) = make();
-        let (other_gpu, other_pci, other_counts) = make();
-
+        let (gpu, pci, counts) = make_on_slot(12);
         let lease = gpu::GpuLease::acquire_pinned(gpu).unwrap();
         assert!(!lease.bar1_recovery_required());
         {
             let guard = lease.lock_register_io().unwrap();
-            guard.mark_bar1_recovery_required();
+            guard.reserve_bar1_recovery().unwrap().require_recovery();
         }
         drop(lease);
-
-        let reopened = gpu::GpuLease::acquire_pinned(gpu).unwrap();
-        let other = gpu::GpuLease::acquire_pinned(other_gpu).unwrap();
-        assert!(reopened.bar1_recovery_required());
-        assert!(!other.bar1_recovery_required());
-        drop(reopened);
-        drop(other);
-
         remove(gpu, pci);
-        remove(other_gpu, other_pci);
         assert_eq!(counts.destroyed.load(Ordering::Acquire), 1);
-        assert_eq!(other_counts.destroyed.load(Ordering::Acquire), 1);
+
+        let (replacement_gpu, replacement_pci, _) = make_on_slot(12);
+        let (other_gpu, other_pci, _) = make_on_slot(13);
+        let replacement = gpu::GpuLease::acquire_pinned(replacement_gpu).unwrap();
+        let other = gpu::GpuLease::acquire_pinned(other_gpu).unwrap();
+        assert!(replacement.bar1_recovery_required());
+        assert!(!other.bar1_recovery_required());
+        {
+            let guard = replacement.lock_register_io().unwrap();
+            assert_eq!(guard.reserve_bar1_recovery().err(), Some(-16));
+        }
+        {
+            let guard = other.lock_register_io().unwrap();
+            let slot = guard.reserve_bar1_recovery().unwrap();
+            assert_eq!(guard.reserve_bar1_recovery().err(), Some(-16));
+            drop(slot);
+            assert!(guard.reserve_bar1_recovery().is_ok());
+        }
+        drop(replacement);
+        drop(other);
+        remove(replacement_gpu, replacement_pci);
+        remove(other_gpu, other_pci);
     }
 }
