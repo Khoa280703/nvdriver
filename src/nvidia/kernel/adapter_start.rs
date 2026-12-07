@@ -1693,11 +1693,12 @@ fn run_first_open_stages(
             load_outcome = Some(stage::load(&mut stages, 0));
         }
     }
-    stages.finish_result(pre_init_outcome, init_outcome, load_outcome)?;
+    let outcome = stages.finish_result(pre_init_outcome, init_outcome, load_outcome);
     if lease.bar1_recovery_required() {
-        return Err(-5);
+        // EUCLEAN is returned to the runtime worker after ordinary unload stages.
+        return Err(-117);
     }
-    Ok(())
+    outcome
 }
 
 /// Note codes for Maxwell (`GM107`–`GM206`) & Pascal (`GP100`–`GP108`) pre-GSP bring-up.
@@ -2929,7 +2930,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
         let result: Result<(), i32> = (|| {
             let lease = gpu_registry::acquire(key.read())?;
             if lease.bar1_recovery_required() {
-                return Err(-5);
+                return Err(-117);
             }
             open_trace_note(lease.pci_token(), 0x02);
             lease.with_open_power(|| {
@@ -2999,7 +3000,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     let _api = ApiGuard::acquire();
                     let mut guard = lease.lock_register_io()?;
                     if lease.bar1_recovery_required() {
-                        return Err(-5);
+                        return Err(-117);
                     }
                     #[cfg(nv_rs_edu_guest)]
                     let prepared = device_software::prepare_edu(&lease, &mut guard);

@@ -440,7 +440,7 @@ pub(crate) fn run(
         note(NOTE_RESULT, RESULT_INPUTS);
         return Err(-95);
     }
-    let recovery = space
+    let mut recovery = space
         .has_partial_directory()
         .then(|| io.registers.reserve_bar1_recovery())
         .transpose()?;
@@ -671,7 +671,7 @@ pub(crate) fn run(
     if cleaned.is_err() && result == RESULT_PASS {
         result = RESULT_TEARDOWN;
     }
-    if (unbound.is_err() || cleaned.is_err()) && let Some(recovery) = &recovery {
+    if (unbound.is_err() || cleaned.is_err()) && let Some(recovery) = &mut recovery {
         recovery.require_recovery();
     }
     let mastering_quiesced = if !master_was_on {
@@ -757,7 +757,7 @@ pub(crate) fn run_runtime_hold(
     if inputs.is_err() {
         return;
     }
-    let Ok(recovery) = io.registers.reserve_bar1_recovery() else {
+    let Ok(mut recovery) = io.registers.reserve_bar1_recovery() else {
         io.note(NOTE_STAGE, STAGE_INPUTS | 1);
         return;
     };

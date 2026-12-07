@@ -5,11 +5,13 @@ use core::{
     ffi::c_void,
     mem,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering},
 };
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
     fn nv_rs_pci_retain_devinit_dma(pci: *mut c_void);
+    fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
+    fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_pci_drain_removed_dma(pci: *mut c_void) -> i32;
     fn nv_rs_pci_power_get(pci: *mut c_void) -> i32;
     fn nv_rs_pci_power_put(pci: *mut c_void);
@@ -434,8 +436,7 @@ impl GpuLease {
     }
     pub(crate) fn bar1_recovery_required(&self) -> bool {
         self.pci_identity().is_ok_and(|identity| {
-            let key = pci_function_key(identity) | BAR1_RECOVERY_REQUIRED;
-            BAR1_RECOVERY_SLOTS.iter().any(|slot| slot.load(Ordering::Acquire) == key)
+            bar1_recovery_contains(pci_function_key(identity))
         })
     }
 
@@ -692,18 +693,18 @@ impl Drop for PowerReference {
 impl LockedGpuRegisters {
     pub(crate) fn reserve_bar1_recovery(&self) -> Result<Bar1RecoverySlot, i32> {
         let key = pci_function_key(self.registers.gpu.pci_identity()?);
-        if BAR1_RECOVERY_SLOTS
-            .iter()
-            .any(|slot| slot.load(Ordering::Acquire) & !BAR1_RECOVERY_REQUIRED == key)
-        {
+        if bar1_recovery_contains(key) {
             return Err(-16);
         }
-        for slot in &BAR1_RECOVERY_SLOTS {
-            if slot.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                return Ok(Bar1RecoverySlot(slot));
-            }
+        let node = NonNull::new(unsafe {
+            nv_rs_clock_store_alloc(mem::size_of::<Bar1RecoveryRecord>())
+                .cast::<Bar1RecoveryRecord>()
+        })
+        .ok_or(-12)?;
+        unsafe {
+            node.as_ptr().write(Bar1RecoveryRecord { key, next: ptr::null_mut() });
         }
-        Err(-28)
+        Ok(Bar1RecoverySlot(Some(node)))
     }
 
     /// Execute a sleepable adapter operation under a temporary PCI runtime
@@ -1280,25 +1281,65 @@ const EMPTY_RETAINED_GP100: RetainedGp100Baseline = RetainedGp100Baseline {
 /// card at the same PCI BDF can never inherit another card's HBM coefficient.
 static RETAINED_GP100_BASELINES: [RetainedGp100Baseline; 32] = [EMPTY_RETAINED_GP100; 32];
 
-const BAR1_RECOVERY_REQUIRED: u64 = 1 << 62;
-// Reserve before programming BAR1, while the PCI function's operation mutex is held.
-// Failed retirements stay bound to the PCI address for the lifetime of the module.
-static BAR1_RECOVERY_SLOTS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+struct Bar1RecoveryRecord {
+    key: u64,
+    next: *mut Bar1RecoveryRecord,
+}
 
-pub(crate) struct Bar1RecoverySlot(&'static AtomicU64);
+// Only failed retirements publish records. The link and key are immutable after
+// publication, and no record is freed while PCI owners can still read the list.
+static BAR1_RECOVERY: AtomicPtr<Bar1RecoveryRecord> = AtomicPtr::new(ptr::null_mut());
+
+fn bar1_recovery_contains(key: u64) -> bool {
+    let mut head = BAR1_RECOVERY.load(Ordering::Acquire);
+    while let Some(record) = unsafe { head.as_ref() } {
+        if record.key == key {
+            return true;
+        }
+        head = record.next;
+    }
+    false
+}
+
+pub(crate) struct Bar1RecoverySlot(Option<NonNull<Bar1RecoveryRecord>>);
 
 impl Bar1RecoverySlot {
-    pub(crate) fn require_recovery(&self) {
-        self.0.fetch_or(BAR1_RECOVERY_REQUIRED, Ordering::Release);
+    pub(crate) fn require_recovery(&mut self) {
+        let Some(mut record) = self.0.take() else { return };
+        let mut head = BAR1_RECOVERY.load(Ordering::Acquire);
+        loop {
+            // The record is still private until the compare-exchange succeeds.
+            unsafe { record.as_mut().next = head };
+            match BAR1_RECOVERY.compare_exchange_weak(
+                head, record.as_ptr(), Ordering::AcqRel, Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(current) => head = current,
+            }
+        }
     }
 }
 
 impl Drop for Bar1RecoverySlot {
     fn drop(&mut self) {
-        if self.0.load(Ordering::Acquire) & BAR1_RECOVERY_REQUIRED == 0 {
-            self.0.store(0, Ordering::Release);
+        if let Some(record) = self.0.take() {
+            // Allocation and release both run in sleepable process context.
+            let _ = unsafe { nv_rs_clock_store_free(record.as_ptr().cast()) };
         }
     }
+}
+
+/// The module shutdown caller has unregistered the PCI drivers and joined their workers.
+pub(crate) fn drain_bar1_recovery() -> Result<(), i32> {
+    while let Some(record) = NonNull::new(BAR1_RECOVERY.load(Ordering::Acquire)) {
+        let next = unsafe { record.as_ref().next };
+        let status = unsafe { nv_rs_clock_store_free(record.as_ptr().cast()) };
+        if status != 0 {
+            return Err(status);
+        }
+        BAR1_RECOVERY.store(next, Ordering::Release);
+    }
+    Ok(())
 }
 
 const fn pci_function_key(id: PciIdentity) -> u64 {

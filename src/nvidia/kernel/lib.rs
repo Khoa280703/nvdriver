@@ -383,6 +383,7 @@ pub extern "C" fn nv_rs_software_manager_init() -> i32 {
 pub extern "C" fn nv_rs_software_manager_shutdown() -> i32 {
     runtime_threads::shutdown()
         .and_then(|()| software_manager::shutdown())
+        .and_then(|()| gpu::drain_bar1_recovery())
         .map_or_else(|error| error, |()| 0)
 }
 /// # Safety

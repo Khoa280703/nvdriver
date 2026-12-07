@@ -94,6 +94,10 @@ unsafe fn make() -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
 }
 
 unsafe fn make_on_slot(slot: u32) -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
+    unsafe { make_at(0x1a, slot) }
+}
+
+unsafe fn make_at(bus: u32, slot: u32) -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
     unsafe {
         let pci = fixture_pci_create();
         let raw = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
@@ -131,7 +135,7 @@ unsafe fn make_on_slot(slot: u32) -> (*mut gpu::KernelGpu, *mut c_void, Arc<Coun
         );
         // Identical PCI tuples deliberately do not collapse distinct storage owners.
         assert_eq!(
-            gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 0, 0x1a, slot, 0, 0),
+            gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 0, bus, slot, 0, 0),
             0
         );
         (raw.cast(), pci, counts)
@@ -502,14 +506,38 @@ fn bar1_recovery_survives_owner_replacement_on_the_same_pci_function() {
         }
         {
             let guard = other.lock_register_io().unwrap();
-            let slot = guard.reserve_bar1_recovery().unwrap();
-            assert_eq!(guard.reserve_bar1_recovery().err(), Some(-16));
-            drop(slot);
+            drop(guard.reserve_bar1_recovery().unwrap());
             assert!(guard.reserve_bar1_recovery().is_ok());
         }
         drop(replacement);
         drop(other);
         remove(replacement_gpu, replacement_pci);
         remove(other_gpu, other_pci);
+        gpu::drain_bar1_recovery().unwrap();
+    }
+}
+
+#[test]
+fn retained_bar1_failures_do_not_consume_healthy_function_capacity() {
+    unsafe {
+        for n in 0..40 {
+            let (gpu, pci, _) = make_at(0x2a + n / 32, n % 32);
+            let lease = gpu::GpuLease::acquire_pinned(gpu).unwrap();
+            let guard = lease.lock_register_io().unwrap();
+            guard.reserve_bar1_recovery().unwrap().require_recovery();
+            drop(guard);
+            drop(lease);
+            remove(gpu, pci);
+        }
+
+        let (gpu, pci, _) = make_at(0x2c, 0);
+        let lease = gpu::GpuLease::acquire_pinned(gpu).unwrap();
+        assert!(!lease.bar1_recovery_required());
+        let guard = lease.lock_register_io().unwrap();
+        assert!(guard.reserve_bar1_recovery().is_ok());
+        drop(guard);
+        drop(lease);
+        remove(gpu, pci);
+        gpu::drain_bar1_recovery().unwrap();
     }
 }
