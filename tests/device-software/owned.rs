@@ -471,3 +471,31 @@ fn factory_samples_current_boot_registers_before_allocating() {
     }
     teardown();
 }
+
+#[test]
+fn bar1_recovery_required_survives_leases_and_stays_on_its_owner() {
+    unsafe {
+        let (gpu, pci, counts) = make();
+        let (other_gpu, other_pci, other_counts) = make();
+
+        let lease = gpu::GpuLease::acquire_pinned(gpu).unwrap();
+        assert!(!lease.bar1_recovery_required());
+        {
+            let guard = lease.lock_register_io().unwrap();
+            guard.mark_bar1_recovery_required();
+        }
+        drop(lease);
+
+        let reopened = gpu::GpuLease::acquire_pinned(gpu).unwrap();
+        let other = gpu::GpuLease::acquire_pinned(other_gpu).unwrap();
+        assert!(reopened.bar1_recovery_required());
+        assert!(!other.bar1_recovery_required());
+        drop(reopened);
+        drop(other);
+
+        remove(gpu, pci);
+        remove(other_gpu, other_pci);
+        assert_eq!(counts.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(other_counts.destroyed.load(Ordering::Acquire), 1);
+    }
+}

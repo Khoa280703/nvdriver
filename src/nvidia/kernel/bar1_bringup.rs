@@ -822,7 +822,8 @@ pub(crate) fn run_runtime_hold(
         let _ = bar1_setup::unbind(&mut io);
         space.unbound();
     } else if let Err(status) = space.retire(&mut io, plan) {
-        // Leave any unconfirmed page in the pool and still revoke the BAR2 slots.
+        // Block another runtime open on this owner and still revoke the BAR2 slots.
+        io.registers.mark_bar1_recovery_required();
         io.note(NOTE_STAGE, STAGE_UNBIND | 1);
         io.note(NOTE_DESTROY, status.0);
     }
@@ -839,6 +840,9 @@ pub(crate) fn run_runtime_hold(
             .and_then(|()| bar2_setup::invalidate_bar(&mut io, plan))
             .is_err();
         if failed {
+            if mapped_va.is_none() || space.has_partial_directory() {
+                io.registers.mark_bar1_recovery_required();
+            }
             io.note(NOTE_STAGE, STAGE_DESTROY | 1);
         }
     }

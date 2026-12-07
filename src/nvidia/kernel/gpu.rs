@@ -5,7 +5,7 @@ use core::{
     ffi::c_void,
     mem,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
@@ -89,6 +89,8 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // Blocks first-open for this owner after BAR1 retirement could not be confirmed.
+    bar1_recovery_required: AtomicBool,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -432,6 +434,10 @@ impl GpuLease {
         }
         unsafe { Ok((*self.raw.as_ptr()).boot) }
     }
+    pub(crate) fn bar1_recovery_required(&self) -> bool {
+        unsafe { (*self.raw.as_ptr()).bar1_recovery_required.load(Ordering::Acquire) }
+    }
+
     /// Returns any retained GP100 HBMPLL baseline still awaiting verified restore.
     pub(crate) fn gp100_hbm_baseline(&self) -> Option<nv_rs_core::gpu::hbm_clock::HbmCoeff> {
         let raw = unsafe {
@@ -683,6 +689,15 @@ impl Drop for PowerReference {
 }
 
 impl LockedGpuRegisters {
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn mark_bar1_recovery_required(&self) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .bar1_recovery_required
+                .store(true, Ordering::Release);
+        }
+    }
+
     /// Execute a sleepable adapter operation under a temporary PCI runtime
     /// power reference. The reference is always released before unlocking.
     /// # Safety
@@ -894,6 +909,7 @@ impl KernelGpu {
                 pci_identity: None,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                bar1_recovery_required: AtomicBool::new(false),
             })
         }
     }
@@ -997,6 +1013,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).bar1_recovery_required),
+                self.bar1_recovery_required,
             );
         }
     }
