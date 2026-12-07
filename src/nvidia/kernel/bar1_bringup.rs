@@ -814,22 +814,31 @@ pub(crate) fn run_runtime_hold(
     } else {
         None
     };
-    if let Some(va) = mapped_va {
+    if let Some(va) = mapped_va.filter(|_| !space.has_partial_directory()) {
         let _ = space.unmap(&mut io, plan, va);
-    }
-    if space.root().is_some() {
         let _ = space.destroy(&mut io, plan);
-    }
-    let _ = bar1_setup::unbind(&mut io);
-    space.unbound();
-    for slot in 0..io.placed {
-        let offset = u64::from(BAR2_BASE_RUNTIME) + u64::from(slot) * PAGE;
-        if let Ok(at) = plan.entry_offset(offset) {
-            let _ = bar1_setup::Io::bar2_write64(&mut io, at, bar2_setup::SPARSE_PTE);
-        }
+        let _ = bar1_setup::unbind(&mut io);
+        space.unbound();
+    } else if let Err(status) = space.retire_identity(&mut io, plan) {
+        // No runtime is published and pages remain reserved if detach fails.
+        io.note(NOTE_STAGE, STAGE_UNBIND | 1);
+        io.note(NOTE_DESTROY, status.0);
+        return;
     }
     if io.placed != 0 {
-        let _ = bar2_setup::flush_page_read(&mut io, plan)
-            .and_then(|()| bar2_setup::invalidate_bar(&mut io, plan));
+        let mut failed = false;
+        for slot in 0..io.placed {
+            let offset = u64::from(BAR2_BASE_RUNTIME) + u64::from(slot) * PAGE;
+            failed |= match plan.entry_offset(offset) {
+                Ok(at) => bar1_setup::Io::bar2_write64(&mut io, at, bar2_setup::SPARSE_PTE).is_err(),
+                Err(_) => true,
+            };
+        }
+        failed |= bar2_setup::flush_page_read(&mut io, plan)
+            .and_then(|()| bar2_setup::invalidate_bar(&mut io, plan))
+            .is_err();
+        if failed {
+            io.note(NOTE_STAGE, STAGE_DESTROY | 1);
+        }
     }
 }

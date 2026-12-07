@@ -604,6 +604,11 @@ enum Fault {
     Fill(u32),
     FlushAfterFill(u32),
     Flush,
+    InvalidateQueue,
+    InvalidateAck,
+    LostMmu,
+    BusyBind,
+    PublishThenTimeout(u32),
 }
 
 /// Records what the module does on the heap model.
@@ -619,6 +624,10 @@ struct Recorder {
 impl bar2_setup::Io for Recorder {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let value = match offset {
+            0x10_0c80 if self.fault == Some(Fault::InvalidateQueue) => 0,
+            0x10_0c80 if self.fault == Some(Fault::InvalidateAck) => 0x20_0000,
+            BIND_STATUS if self.fault == Some(Fault::BusyBind) => 1,
+            0x10_0c80 if self.fault == Some(Fault::LostMmu) => u32::MAX,
             0x10_0c80 => 0x20_8001,
             _ => 0,
         };
@@ -643,8 +652,17 @@ impl bar2_setup::Io for Recorder {
     }
     fn write_combine_flush(&mut self) {}
     fn timeout_start(&mut self, _: Wait) {}
-    fn timeout_check(&mut self, _: Wait) -> NvStatus {
-        NvStatus::OK
+    fn timeout_check(&mut self, wait: Wait) -> NvStatus {
+        let timeout = match wait {
+            Wait::InvalidateQueue => self.fault == Some(Fault::InvalidateQueue),
+            Wait::InvalidateAck => self.fault == Some(Fault::InvalidateAck),
+            _ => false,
+        };
+        if timeout {
+            bar2_setup::TIMEOUT
+        } else {
+            NvStatus::OK
+        }
     }
     fn l2_invalidate_evict(&mut self, _: u32) -> Result<(), NvStatus> {
         panic!()
@@ -657,6 +675,10 @@ impl Io for Recorder {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         self.copies.insert(offset, bytes.to_vec());
+        if self.fault == Some(Fault::PublishThenTimeout(offset)) {
+            self.fault = Some(Fault::InvalidateAck);
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         // Copies that follow each other are one extent in the extract.
         if let Some(last) = self.bar2.last_mut() {
             let fields: Vec<&str> = last.split(' ').collect();
@@ -1105,4 +1127,88 @@ fn the_space_fits_kernel_storage() {
         Ok(Ok(0x20_0000)),
         "2 GiB huge-page BAR1 identity map: {res:?}"
     );
+}
+
+#[test]
+fn short_bar1_does_not_publish_identity_without_invalidation() {
+    let (plan, heap) = heap_at_post_load();
+    for (fault, status) in [
+        (Fault::InvalidateQueue, bar2_setup::TIMEOUT),
+        (Fault::InvalidateAck, bar2_setup::TIMEOUT),
+        (Fault::LostMmu, NvStatus(0xffff)),
+    ] {
+        let mut io = Recorder {
+            heap,
+            bar0: Vec::new(),
+            bar2: Vec::new(),
+            levels: Vec::new(),
+            next_bar2: 0,
+            fault: None,
+            copies: BTreeMap::new(),
+        };
+        let mut space = Space::new(Inputs {
+            aperture: 64 << 20,
+            instance_block: plan.bar1_instance_block(),
+            mailbox: false,
+        });
+        assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+        io.fault = Some(fault);
+        assert_eq!(
+            space.map(
+                &mut io,
+                &plan,
+                Mapping {
+                    address: 0,
+                    bytes: 32 << 20,
+                    page: PageSize::Huge,
+                    downward: false,
+                    read_only: false,
+                }
+            ),
+            Err(status)
+        );
+        assert!(!space.in_use());
+        io.fault = Some(Fault::BusyBind);
+        assert_eq!(
+            space.retire_identity(&mut io, &plan),
+            Err(bar2_setup::TIMEOUT)
+        );
+        assert!(space.root().is_some());
+        assert_ne!(io.heap.free_ranges(), heap.free_ranges());
+        io.fault = None;
+        space.retire_identity(&mut io, &plan).unwrap();
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
+}
+
+#[test]
+fn bound_bar1_directory_rollback_keeps_page_until_detach() {
+    let (plan, heap) = heap_at_post_load();
+    let mut io = Recorder {
+        heap,
+        bar0: Vec::new(),
+        bar2: Vec::new(),
+        levels: Vec::new(),
+        next_bar2: 0,
+        fault: None,
+        copies: BTreeMap::new(),
+    };
+    let mut space = Space::new(Inputs {
+        aperture: 32 << 30,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    let before = io.heap;
+    let parent = space.upper_level(2).unwrap();
+    io.fault = Some(Fault::PublishThenTimeout(parent.bar2));
+    assert_eq!(
+        space.allocate_directory(&mut io, &plan, 0),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert!(space.directory_at(0).is_some());
+    assert_ne!(io.heap.free_ranges(), before.free_ranges());
+    io.fault = None;
+    space.retire_identity(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
 }

@@ -547,6 +547,10 @@ impl Space {
         self.inputs.aperture - PAGE - 1
     }
 
+    pub fn has_partial_directory(&self) -> bool {
+        !self.inputs.aperture.is_multiple_of(DIRECTORY)
+    }
+
     fn check_inputs(&self) -> Result<(), NvStatus> {
         let inputs = self.inputs;
         let reserved = if inputs.mailbox { MAILBOX_BYTES } else { 0 };
@@ -667,9 +671,18 @@ impl Space {
     /// flushes.
     fn commit<I: Io>(&self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
         flush_read(io, plan)?;
-        self.invalidate(io, INVALIDATE_ENTRIES)?;
+        if self.has_partial_directory() {
+            self.invalidate_entries_checked(io)?;
+        } else {
+            self.invalidate(io, INVALIDATE_ENTRIES)?;
+        }
         bus_flush(io)?;
         bus_flush(io)
+    }
+
+    fn invalidate_entries_checked<I: Io>(&self, io: &mut I) -> Result<(), NvStatus> {
+        let root = self.root().ok_or(NvStatus::INVALID_ARGUMENT)?;
+        bar2_setup::invalidate_space(io, root, INVALIDATE_ENTRIES).map_err(status)
     }
 
     /// The allocation of a level failed while the bring-up built the
@@ -717,10 +730,10 @@ impl Space {
             Ok(root) => root,
             Err(status) => return Ok(status),
         };
-        io.bar2_fill(root.bar2, 0, 32)?;
-        unmap_kept(io, plan)?;
         self.upper[0] = root;
         self.upper_count = 1;
+        io.bar2_fill(root.bar2, 0, 32)?;
+        unmap_kept(io, plan)?;
         for index in 1..3 {
             let level = match Self::level(io, plan)? {
                 Ok(level) => level,
@@ -792,8 +805,10 @@ impl Space {
         let mut last = NvStatus::OK;
         while io.read32(BIND_STATUS)? & 3 != 0 {
             if last == bar2_setup::TIMEOUT {
-                // kbusDestroyBar1 _nv039357rm; the register keeps its value.
-                self.destroy(io, plan)?;
+                if !self.has_partial_directory() {
+                    // kbusDestroyBar1 _nv039357rm; the register keeps its value.
+                    self.destroy(io, plan)?;
+                }
                 return Ok(bar2_setup::TIMEOUT);
             }
             last = io.bind_timeout_check();
@@ -1248,6 +1263,15 @@ impl Space {
             Ok(level) => level,
             Err(status) => return Ok(Err(status)),
         };
+        let directory = &mut self.directories[at];
+        directory.present = true;
+        directory.index = index;
+        directory.level = level;
+        for word in 0..4 {
+            directory.sparse[word] = 0;
+            directory.huge[word] = 0;
+            directory.tabled[word] = 0;
+        }
         let entry = lowest.bar2 + u32::from(index) * 8;
         let pointer = bar2_setup::directory_pointer(level.address).to_le_bytes();
         if let Err(status) = Self::copy_run(io, plan, entry, &pointer, 1) {
@@ -1261,7 +1285,7 @@ impl Space {
             let cleanup = Self::copy_run(io, plan, entry, &previous.to_le_bytes(), 1)
                 .and_then(|()| {
                     if self.is_bound() {
-                        self.commit(io, plan)
+                        self.invalidate_entries_checked(io)
                     } else {
                         Ok(())
                     }
@@ -1271,16 +1295,8 @@ impl Space {
                 self.failed = true;
                 return Err(cleanup_status);
             }
+            self.directories[at].present = false;
             return Err(status);
-        }
-        let directory = &mut self.directories[at];
-        directory.present = true;
-        directory.index = index;
-        directory.level = level;
-        for word in 0..4 {
-            directory.sparse[word] = 0;
-            directory.huge[word] = 0;
-            directory.tabled[word] = 0;
         }
         Ok(Ok(at))
     }
@@ -1542,7 +1558,10 @@ impl Space {
                 return Ok(Err(status));
             }
         }
-        self.commit(io, plan)?;
+        if let Err(error) = self.commit(io, plan) {
+            self.failed = true;
+            return Err(error);
+        }
         self.record(Range {
             present: true,
             mapped: true,
@@ -1762,6 +1781,39 @@ impl Space {
         }
         for tables in self.tables.iter_mut() {
             tables.present = false;
+        }
+        self.created = false;
+        Ok(())
+    }
+
+    /// Retire the runtime's huge-page tree only after BAR1 is detached.
+    /// Keep each page tracked until its BAR2 mapping has also been revoked.
+    pub fn retire_identity<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
+        if self.pieces.present || self.tables.iter().any(|table| table.present) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        unbind(io)?;
+        let block = io.read32(BAR1_BLOCK)?;
+        let bind_status = io.read32(BIND_STATUS)?;
+        if block == u32::MAX || block & 0xb000_0000 != 0 || bind_status & 3 != 0 {
+            return Err(bar2_setup::TIMEOUT);
+        }
+        self.bound = false;
+        for directory in self
+            .directories
+            .iter_mut()
+            .filter(|directory| directory.present)
+        {
+            Self::discard_level(io, plan, directory.level)?;
+            directory.present = false;
+        }
+        while self.upper_count != 0 {
+            let level = self.upper[usize::from(self.upper_count - 1)];
+            Self::discard_level(io, plan, level)?;
+            self.upper_count -= 1;
+        }
+        for range in &mut self.ranges {
+            range.present = false;
         }
         self.created = false;
         Ok(())

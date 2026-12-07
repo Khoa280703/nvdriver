@@ -663,8 +663,16 @@ fn invalidate<I: Io>(io: &mut I, plan: &Plan) -> Result<(), Error> {
 /// The invalidate of 040843 for the address space whose root directory is at
 /// `root`, with the caller's command word (0x80000005 for the BAR space).
 pub fn invalidate_space<I: Io>(io: &mut I, root: u64, command: u32) -> Result<(), Error> {
+    fn read_control<I: Io>(io: &mut I) -> Result<u32, Error> {
+        let value = io.read32(MMU_CONTROL).map_err(Error::Register)?;
+        if value == u32::MAX {
+            return Err(Error::Register(NvStatus(0xffff)));
+        }
+        Ok(value)
+    }
+
     io.timeout_start(Wait::InvalidateQueue);
-    while io.read32(MMU_CONTROL).map_err(Error::Register)? & 0xff_0000 == 0 {
+    while read_control(io)? & 0xff_0000 == 0 {
         let status = io.timeout_check(Wait::InvalidateQueue);
         if status != NvStatus::OK {
             return Err(Error::Wait(Wait::InvalidateQueue, status));
@@ -676,7 +684,7 @@ pub fn invalidate_space<I: Io>(io: &mut I, root: u64, command: u32) -> Result<()
         .map_err(Error::Register)?;
     io.write32(MMU_INVALIDATE, command)
         .map_err(Error::Register)?;
-    while io.read32(MMU_CONTROL).map_err(Error::Register)? & 0x8000 == 0 {
+    while read_control(io)? & 0x8000 == 0 {
         let status = io.timeout_check(Wait::InvalidateAck);
         if status != NvStatus::OK {
             return Err(Error::Wait(Wait::InvalidateAck, status));
