@@ -16,6 +16,7 @@ MODULES = ['nvidia_rs_drm', 'nvidia_rs_modeset', 'nvidia_rs_peermem',
            'nvidia_rs_modeset_bridge', 'nvidia_rs_uvm_bridge', CORE]
 HOOKS = r'''
 lsmod() { cat /work/modules; }
+systemctl() { return 0; }
 mountpoint() { return 1; }
 dkms() { return 0; }
 sudo() {
@@ -65,7 +66,8 @@ INSTALL_DIRS = [d for d in ('/usr/lib/modules', '/usr/local/sbin', '/usr/lib/fir
 class UninstallUnbindOrder(unittest.TestCase):
     def exercise(self, modules=MODULES, devices=('0000:01:00.0', '0000:02:00.0'),
                  unload='1', fail_unbind='0', fail_rmmod='', dangling=False,
-                 fuser_busy='0', fail_bind='0', fuser_missing='0', fuser_late='0'):
+                 fuser_busy='0', fail_bind='0', fuser_missing='0', fuser_late='0',
+                 stop_persistenced=None):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -104,6 +106,9 @@ class UninstallUnbindOrder(unittest.TestCase):
             events = (work / 'events').read_text().splitlines()
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertFalse([e for e in events if e.startswith('unexpected:')], events)
+            if stop_persistenced is not None:
+                stops = events.count('service:systemctl stop nvidia-persistenced')
+                self.assertEqual(stops, int(stop_persistenced), events)
             operations = [e for e in events if e.startswith(('unbind:', 'bind:', 'rmmod:'))]
             return operations, proc.stderr
 
@@ -117,12 +122,27 @@ class UninstallUnbindOrder(unittest.TestCase):
         self.assertEqual(ops, ['rmmod:nvidia_rs'])
 
     def test_unload_opt_out_does_not_unbind_or_remove_modules(self):
-        ops, _ = self.exercise(unload='0')
+        ops, _ = self.exercise(unload='0', stop_persistenced=False)
         self.assertEqual(ops, [])
 
     def test_absent_core_does_not_unbind_devices(self):
         ops, _ = self.exercise(modules=['nvidia_rs_drm', 'nvidia'])
         self.assertEqual(ops, ['rmmod:nvidia_rs_drm'])
+
+    def test_stock_only_preserves_persistence_service(self):
+        self.exercise(modules=['nvidia'], stop_persistenced=False)
+
+    def test_coexistence_preserves_persistence_service(self):
+        self.exercise(modules=[CORE, 'nvidia'], stop_persistenced=False)
+
+    def test_coexistence_with_open_clients_leaves_gpus_bound(self):
+        ops, stderr = self.exercise(modules=[CORE, 'nvidia'], fuser_busy='1',
+                                    stop_persistenced=False)
+        self.assertEqual(ops, [])
+        self.assertIn('nvidia_rs has open clients', stderr)
+
+    def test_nvdriver_only_stops_persistence_service(self):
+        self.exercise(modules=[CORE, 'nvidia_uvm'], stop_persistenced=True)
 
     def test_failed_unbind_still_attempts_remaining_devices_and_removal(self):
         ops, _ = self.exercise(modules=[CORE], fail_unbind='1')

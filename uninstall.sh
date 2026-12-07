@@ -16,7 +16,11 @@ have_systemd() { command -v systemctl >/dev/null 2>&1; }
 if [ "$UNLOAD" = "1" ]; then
   echo "== unload =="
   if have_systemd; then
-    sudo systemctl stop nvidia-persistenced 2>/dev/null || true
+    module_list=$(lsmod)
+    # The persistence daemon can serve stock GPUs on a mixed-driver host.
+    if grep -q '^nvidia_rs ' <<<"$module_list" && ! grep -q '^nvidia ' <<<"$module_list"; then
+      sudo systemctl stop nvidia-persistenced 2>/dev/null || true
+    fi
     sudo systemctl stop nvdriver-devnodes.service 2>/dev/null || true
   fi
   # bind mounts the service did not own (e.g. from install.sh's own --bind)
