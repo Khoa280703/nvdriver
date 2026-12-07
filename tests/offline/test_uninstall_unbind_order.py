@@ -15,7 +15,13 @@ CORE = 'nvidia_rs'
 MODULES = ['nvidia_rs_drm', 'nvidia_rs_modeset', 'nvidia_rs_peermem',
            'nvidia_rs_modeset_bridge', 'nvidia_rs_uvm_bridge', CORE]
 HOOKS = r'''
-lsmod() { cat /work/modules; }
+lsmod() {
+    if [ "$FAIL_INITIAL_LSMOD" = 1 ] && [ ! -e /work/lsmod-seen ]; then
+        touch /work/lsmod-seen
+        return 1
+    fi
+    cat /work/modules
+}
 systemctl() { return 0; }
 mountpoint() { return 1; }
 dkms() { return 0; }
@@ -67,7 +73,7 @@ class UninstallUnbindOrder(unittest.TestCase):
     def exercise(self, modules=MODULES, devices=('0000:01:00.0', '0000:02:00.0'),
                  unload='1', fail_unbind='0', fail_rmmod='', dangling=False,
                  fuser_busy='0', fail_bind='0', fuser_missing='0', fuser_late='0',
-                 stop_persistenced=None):
+                 stop_persistenced=None, fail_initial_lsmod='0'):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -95,6 +101,7 @@ class UninstallUnbindOrder(unittest.TestCase):
                        '--clearenv', '--setenv', 'PATH', '/usr/bin:/bin',
                        '--setenv', 'BASH_ENV', '/work/hooks.sh',
                        '--setenv', 'UNLOAD', unload,
+                       '--setenv', 'FAIL_INITIAL_LSMOD', fail_initial_lsmod,
                        '--setenv', 'FAIL_UNBIND', fail_unbind,
                        '--setenv', 'FAIL_RMMOD', fail_rmmod,
                        '--setenv', 'FUSER_BUSY', fuser_busy,
@@ -143,6 +150,11 @@ class UninstallUnbindOrder(unittest.TestCase):
 
     def test_nvdriver_only_stops_persistence_service(self):
         self.exercise(modules=[CORE, 'nvidia_uvm'], stop_persistenced=True)
+
+    def test_initial_lsmod_failure_preserves_persistence_and_continues(self):
+        ops, _ = self.exercise(modules=[CORE], devices=(), stop_persistenced=False,
+                               fail_initial_lsmod='1')
+        self.assertEqual(ops, ['rmmod:nvidia_rs'])
 
     def test_failed_unbind_still_attempts_remaining_devices_and_removal(self):
         ops, _ = self.exercise(modules=[CORE], fail_unbind='1')
