@@ -86,6 +86,24 @@
 use super::bar2_setup::{self, Plan};
 use nv_rs_abi::NvStatus;
 
+/// A contiguous BAR1 mapping from VRAM byte zero.
+#[derive(Clone, Copy)]
+pub struct IdentityWindow {
+    pub base: u64,
+    pub bytes: u64,
+}
+
+impl IdentityWindow {
+    /// Convert a VRAM range to a BAR1 offset if it fits in this mapping.
+    pub fn offset(self, offset: u64, length: u64) -> Option<u64> {
+        let end = offset.checked_add(length)?;
+        if end > self.bytes {
+            return None;
+        }
+        self.base.checked_add(offset)
+    }
+}
+
 const PAGE: u64 = 0x1000;
 const GROUP: u64 = 0x1_0000;
 const SLOT: u64 = 0x20_0000;

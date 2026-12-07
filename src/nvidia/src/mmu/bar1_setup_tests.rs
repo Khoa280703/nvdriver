@@ -1,5 +1,22 @@
 extern crate std;
 use super::*;
+
+#[test]
+fn short_identity_window_rejects_ranges_outside_installed_mapping() {
+    let window = IdentityWindow {
+        base: 2 << 20,
+        bytes: 32 << 20,
+    };
+    assert_eq!(window.offset(0, PAGE), Some(2 << 20));
+    assert_eq!(
+        window.offset((32 << 20) - PAGE, PAGE),
+        Some((34 << 20) - PAGE)
+    );
+    assert_eq!(window.offset((32 << 20) - PAGE, 2 * PAGE), None);
+    assert_eq!(window.offset(32 << 20, PAGE), None);
+    assert_eq!(window.offset(40 << 20, PAGE), None);
+    assert_eq!(window.offset(u64::MAX, PAGE), None);
+}
 use crate::mmu::bar2_setup::{Inputs as Bar2Inputs, Wait};
 use crate::mmu::placement;
 use std::{collections::BTreeMap, format, string::String, vec::Vec};

@@ -164,8 +164,8 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
         // offset `base + offset` before the OS helpers add
         // `pci_resource_start(bar1)`. A guest/GSP path without a window has
         // base 0 and keeps the plain offset.
-        let bar1_offset = offset
-            .checked_add(super::bar1_identity_base(gpu))
+        let bar1_offset = super::bar1_identity_window(gpu)
+            .map_or(Some(offset), |window| window.offset(offset, length))
             .ok_or(status::INVALID_ADDRESS)?;
         if crate::gsp_route::bar1_doorbell(gpu)
             .is_some_and(|d| bar1_offset.checked_add(length).is_none_or(|end| end > d))
@@ -368,7 +368,9 @@ impl OsMemory for KernelOs {
             return Err(status::NOT_SUPPORTED);
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let bar1_base = super::bar1_identity_base(gpu);
+        let window = super::bar1_identity_window(gpu);
+        #[cfg(not(nv_rs_edu_guest))]
+        let bar1_base = window.map_or(0, |window| window.base);
         #[cfg(not(nv_rs_edu_guest))]
         {
             let doorbell = crate::gsp_route::bar1_doorbell(gpu);
@@ -379,9 +381,8 @@ impl OsMemory for KernelOs {
                 let seg_len = (ext.last - ext.base)
                     .checked_add(1)
                     .ok_or(status::INVALID_ARGUMENT)?;
-                let bar1_offset = ext
-                    .base
-                    .checked_add(bar1_base)
+                let bar1_offset = window
+                    .map_or(Some(ext.base), |window| window.offset(ext.base, seg_len))
                     .ok_or(status::INVALID_ADDRESS)?;
                 let bar1_end = bar1_offset
                     .checked_add(seg_len)

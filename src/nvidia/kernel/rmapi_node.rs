@@ -350,23 +350,18 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     }
 }
 
-/// Bytes of a GV100's video memory its BAR1 identity window maps from VRAM 0 (bar1_bringup's first 2 GiB - 2 MiB,
-/// or what `extend_bar1_identity_map` extended it to); 0 without a window.
+/// Bytes of video memory mapped from VRAM zero by the GV100 BAR1 identity window.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_identity_bytes(gpu_id: u32) -> u64 {
-    unsafe {
-        (*ptr::addr_of!(LIVE_ENGINES))
-            .by_gpu(gpu_id)
-            .map_or(0, |e| {
-                if e.bar1_identity_base == 0 {
-                    0
-                } else if e.bar1_ext_bytes != 0 {
-                    e.bar1_ext_bytes
-                } else {
-                    0x7fe0_0000
-                }
-            })
-    }
+    bar1_identity_window(gpu_id).map_or(0, |window| window.bytes)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_identity_window(gpu_id: u32) -> Option<nv_rs_core::mmu::bar1_setup::IdentityWindow> {
+    let engine = unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id)? };
+    let mut window = engine.bar1_identity;
+    window.bytes = window.bytes.max(engine.bar1_ext_bytes);
+    (window.bytes != 0).then_some(window)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -394,11 +389,7 @@ pub(crate) fn pascal_userd_offset(
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_identity_base(gpu_id: u32) -> u64 {
-    unsafe {
-        (*ptr::addr_of!(LIVE_ENGINES))
-            .by_gpu(gpu_id)
-            .map_or(0, |e| e.bar1_identity_base)
-    }
+    bar1_identity_window(gpu_id).map_or(0, |window| window.base)
 }
 
 /// Returns the PCIe bus physical base of `gpu_id`'s BAR1 identity window
@@ -1816,7 +1807,7 @@ unsafe fn populate_live_inforom(
 pub(crate) unsafe fn activate_runtime(
     pci: *mut core::ffi::c_void,
     main_ctx_size: u64,
-    bar1_base: u64,
+    bar1_identity: nv_rs_core::mmu::bar1_setup::IdentityWindow,
     vram_usable: u64,
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
@@ -1851,7 +1842,7 @@ pub(crate) unsafe fn activate_runtime(
             gpu_id,
             pci,
             main_ctx_size,
-            bar1_base,
+            bar1_identity,
             clamped_vram,
             golden,
             &node.classes.channels,

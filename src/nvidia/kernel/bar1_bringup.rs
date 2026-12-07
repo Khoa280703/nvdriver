@@ -781,7 +781,10 @@ pub(crate) fn run_runtime_hold(
                 crate::rmapi_node::activate_runtime(
                     pci,
                     main_ctx_size,
-                    mapped_va,
+                    bar1_setup::IdentityWindow {
+                        base: mapped_va,
+                        bytes: map_bytes,
+                    },
                     computed.usable,
                     nvlink_ready,
                     golden,

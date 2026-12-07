@@ -447,7 +447,7 @@ pub struct LiveEngine {
     pub gpu_id: u32,
     pub pci: *mut c_void,
     pub arch_mode: EngineArchMode,
-    pub bar1_identity_base: u64,
+    pub bar1_identity: nv_rs_core::mmu::bar1_setup::IdentityWindow,
     pascal_userd_bar1: Option<PascalUserdBar1>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
@@ -537,7 +537,7 @@ impl LiveEngine {
             gpu_id: 0,
             pci: core::ptr::null_mut(),
             arch_mode: EngineArchMode::VoltaGv100,
-            bar1_identity_base: 0,
+            bar1_identity: nv_rs_core::mmu::bar1_setup::IdentityWindow { base: 0, bytes: 0 },
             pascal_userd_bar1: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
@@ -2097,7 +2097,7 @@ impl LiveEngine {
         gpu_id: u32,
         pci: *mut c_void,
         main_ctx_size: u64,
-        bar1_base: u64,
+        bar1_identity: nv_rs_core::mmu::bar1_setup::IdentityWindow,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
@@ -2111,7 +2111,7 @@ impl LiveEngine {
         }
         self.ce_pce2lce_key = hw_pce_key;
         self.reset_mig_and_pmu_defaults(false);
-        self.bar1_identity_base = bar1_base;
+        self.bar1_identity = bar1_identity;
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
         self.vram_cursor = vram_cursor;
         self.vram_floor = vram_floor;
@@ -2196,7 +2196,7 @@ impl LiveEngine {
 
     /// Extends GV100 BAR1's 1:1 2 MiB huge-page identity map beyond `bar1_bringup`'s initial
     /// `0..2 GiB - 2 MiB` window (`dir_idx 0..=3`) to cover all usable user VRAM (`video_last + 1`),
-    /// clamped to the PCI BAR1 aperture (`bar1_aperture - bar1_identity_base`).
+    /// clamped to the PCI BAR1 aperture (`bar1_aperture - bar1_identity.base`).
     ///
     /// Without this, any `NV01_MEMORY_LOCAL_USER` (`0x40`) CPU BAR1 mapping — notably a second
     /// process's channel `USERD` allocated above 2 GiB VRAM after a large model is resident —
@@ -2206,10 +2206,11 @@ impl LiveEngine {
         self.bar1_ext_pde1 = 0;
         self.bar1_ext_dir_end = 0;
         self.bar1_ext_bytes = 0;
+        const START_VA: u64 = 0x8000_0000; // First 512 MiB directory after the initial window.
         if !self.active
             || self.pci.is_null()
             || !matches!(self.arch_mode, EngineArchMode::VoltaGv100)
-            || self.bar1_identity_base == 0
+            || self.bar1_identity.base.checked_add(self.bar1_identity.bytes) != Some(START_VA)
         {
             return;
         }
@@ -2251,19 +2252,18 @@ impl LiveEngine {
         }
 
         let (_, _, video_last) = gv100_vram_window(vram_usable);
-        let max_phys = aperture.saturating_sub(self.bar1_identity_base) & !0x1f_ffff;
+        let max_phys = aperture.saturating_sub(self.bar1_identity.base) & !0x1f_ffff;
         let target_phys = video_last
             .saturating_add(1)
             .div_ceil(0x20_0000)
             .saturating_mul(0x20_0000)
             .min(max_phys);
-        let start_va: u64 = 0x8000_0000; // dir_idx 4 (first 512 MiB PDE0 past bar1_bringup's 0..2 GiB)
-        if target_phys + self.bar1_identity_base <= start_va {
+        if target_phys + self.bar1_identity.base <= START_VA {
             return;
         }
-        let end_va = target_phys + self.bar1_identity_base;
+        let end_va = target_phys + self.bar1_identity.base;
         let mut max_dir = 4u32;
-        let mut dir_va = start_va;
+        let mut dir_va = START_VA;
         while dir_va < end_va {
             let dir_idx = (dir_va >> 29) as u32;
             if dir_idx >= 512 {
@@ -2278,7 +2278,7 @@ impl LiveEngine {
                 if va >= end_va {
                     break;
                 }
-                let phys = va - self.bar1_identity_base;
+                let phys = va - self.bar1_identity.base;
                 // 2 MiB huge-page PTE in PDE0 dual entry (low 8B = PTE, high 8B = 0):
                 // VALID=1 | VID_MEM(0) | VOL=0 | RO=0 | ATOMIC_DISABLE=0 | KIND=0.
                 let pte_lo = ((phys >> 12) << 8) | 0x01;
@@ -2330,11 +2330,11 @@ impl LiveEngine {
         // Publish extended BAR1 extent only after invalidation completes so peer P2P
         // never observes an uninvalidated translation.
         self.bar1_ext_bytes = if max_dir > 4 {
-            (u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base
+            (u64::from(max_dir) << 29).min(end_va) - self.bar1_identity.base
         } else {
             0
         };
-        let mapped_mib = ((u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base) >> 20;
+        let mapped_mib = ((u64::from(max_dir) << 29).min(end_va) - self.bar1_identity.base) >> 20;
         unsafe { nv_rs_bringup_note(self.pci, NOTE_BAR1_EXTEND, mapped_mib as u32) };
     }
 
@@ -3075,7 +3075,7 @@ impl LiveEngine {
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
-        self.bar1_identity_base = 0;
+        self.bar1_identity = nv_rs_core::mmu::bar1_setup::IdentityWindow { base: 0, bytes: 0 };
         self.rm_default_pdb = 0;
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
@@ -5203,7 +5203,7 @@ impl LiveEnginePool {
         gpu_id: u32,
         pci: *mut c_void,
         main_ctx_size: u64,
-        bar1_base: u64,
+        bar1_identity: nv_rs_core::mmu::bar1_setup::IdentityWindow,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
@@ -5221,7 +5221,7 @@ impl LiveEnginePool {
                 gpu_id,
                 pci,
                 main_ctx_size,
-                bar1_base,
+                bar1_identity,
                 vram_usable,
                 golden,
                 runlists,
