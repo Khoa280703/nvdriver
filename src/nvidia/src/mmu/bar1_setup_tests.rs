@@ -269,10 +269,9 @@ fn replay_row(name: &str, script: &str, statuses: &str, events: &str, plan: &Pla
     let mut space = Space::new(inputs(false));
     // Not implemented either: a GPU marked lost or in reset.
     let lost = steps.iter().any(|step| step.starts_with("E:9"));
-    if lost || !inputs(false).aperture.is_multiple_of(1 << 29) {
-        // Not implemented: an aperture that ends inside a 512 MiB entry (the
-        // original makes a lowest directory for the part). Refused before
-        // any access.
+    if lost || !inputs(false).aperture.is_multiple_of(SLOT) {
+        // An aperture ending within a 2 MiB slot still requires smaller
+        // page tables during initialization.
         if !lost {
             let mut none = Replay::new(name, "", plan);
             assert_eq!(space.init(&mut none, plan), Err(NvStatus::NOT_SUPPORTED));
@@ -581,6 +580,15 @@ U faf288 8;R fa9000;Z 251000 1000;R fa9000;U 250000 8;R fa9000;\
 U faf290 8;R fa9000;Z 252000 1000;R fa9000;U 251000 8;R fa9000;U 252000 200;R fa9000;\
 R fa9000;W 208 7ffffffff;W 204 7;W 200 fdf77c00;R fa9000;R fa9000;R fa9000";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    Placement(u32),
+    Copy(u32),
+    Fill(u32),
+    FlushAfterFill(u32),
+    Flush,
+}
+
 /// Records what the module does on the heap model.
 struct Recorder {
     heap: placement::InternalHeap<4>,
@@ -588,6 +596,8 @@ struct Recorder {
     bar2: Vec<String>,
     levels: Vec<u64>,
     next_bar2: u32,
+    fault: Option<Fault>,
+    copies: BTreeMap<u32, Vec<u8>>,
 }
 impl bar2_setup::Io for Recorder {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -603,6 +613,10 @@ impl bar2_setup::Io for Recorder {
         Ok(())
     }
     fn bar2_read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if self.fault == Some(Fault::Flush) {
+            self.fault = None;
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         self.bar2.push(format!("R {offset:x}"));
         Ok(0)
     }
@@ -621,6 +635,11 @@ impl bar2_setup::Io for Recorder {
 }
 impl Io for Recorder {
     fn bar2_copy_to(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        if self.fault == Some(Fault::Copy(offset)) {
+            self.fault = None;
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        self.copies.insert(offset, bytes.to_vec());
         // Copies that follow each other are one extent in the extract.
         if let Some(last) = self.bar2.last_mut() {
             let fields: Vec<&str> = last.split(' ').collect();
@@ -634,6 +653,13 @@ impl Io for Recorder {
     }
     fn bar2_fill(&mut self, offset: u32, value: u8, bytes: u32) -> Result<(), NvStatus> {
         assert_eq!(value, 0);
+        if self.fault == Some(Fault::Fill(offset)) {
+            self.fault = None;
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if self.fault == Some(Fault::FlushAfterFill(offset)) {
+            self.fault = Some(Fault::Flush);
+        }
         self.bar2.push(format!("Z {offset:x} {bytes:x}"));
         Ok(())
     }
@@ -657,6 +683,10 @@ impl Io for Recorder {
     }
     fn bar2_place(&mut self, bytes: u32) -> Result<u32, NvStatus> {
         let offset = self.next_bar2;
+        if self.fault == Some(Fault::Placement(offset)) {
+            self.fault = None;
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         self.next_bar2 += bytes;
         Ok(offset)
     }
@@ -695,6 +725,8 @@ fn traced_setup_is_reproduced() {
         // the BAR2 test (offset 0); at PostLoad its lowest free offset is
         // 0x250000 on the traced boot.
         next_bar2: 0,
+        fault: None,
+        copies: BTreeMap::new(),
     };
     let mut space = Space::new(Inputs {
         aperture: aperture_bytes(32 << 30, None),
@@ -763,6 +795,182 @@ fn traced_setup_is_reproduced() {
 }
 
 #[test]
+fn short_bar1_maps_and_releases_its_tail_directory() {
+    for aperture in [64 << 20, 576 << 20] {
+        let (plan, heap) = heap_at_post_load();
+        let mut io = Recorder {
+            heap,
+            bar0: Vec::new(),
+            bar2: Vec::new(),
+            levels: Vec::new(),
+            next_bar2: 0,
+            fault: None,
+            copies: BTreeMap::new(),
+        };
+        let mut space = Space::new(Inputs {
+            aperture,
+            instance_block: plan.bar1_instance_block(),
+            mailbox: true,
+        });
+        space.instance_block_zero(&mut io, &plan).unwrap();
+        assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+        let tail_index = (aperture / DIRECTORY) as u16;
+        let tail = space.directory_at(tail_index).unwrap();
+        assert!(space.slot(tail, 0) == Slot::Sparse);
+        assert!(space.slot(tail, 31) == Slot::Sparse);
+        assert!(space.slot(tail, 32) == Slot::Invalid);
+        assert_eq!(io.levels.len(), 4);
+        let parent = space.upper_level(2).unwrap();
+        let tail_level = space.directory_level(tail).unwrap();
+        assert_eq!(
+            io.copies[&(parent.bar2 + u32::from(tail_index) * 8)],
+            bar2_setup::directory_pointer(tail_level.address).to_le_bytes()
+        );
+        if tail_index != 0 {
+            assert_eq!(io.copies[&parent.bar2], SPARSE.to_le_bytes());
+        }
+        for slot in 0..32 {
+            assert_eq!(io.copies[&(tail_level.bar2 + slot * 16)], wide(SPARSE));
+        }
+        assert!(!io.copies.contains_key(&(tail_level.bar2 + 32 * 16)));
+        assert!(io.bar2.contains(&format!("Z {:x} 1000", tail_level.bar2)));
+        assert!(io
+            .bar2
+            .contains(&format!("W {VA_LIMIT_WORD:x} {:x}", aperture - 1)));
+        let va = space
+            .map(
+                &mut io,
+                &plan,
+                Mapping {
+                    address: 0,
+                    bytes: 32 << 20,
+                    page: PageSize::Huge,
+                    downward: false,
+                    read_only: false,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(va, 2 << 20);
+        space.unmap(&mut io, &plan, va).unwrap();
+        space.destroy(&mut io, &plan).unwrap();
+        unbind(&mut io).unwrap();
+        assert_eq!(io.bar0.last().unwrap(), "W 1704 0");
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
+}
+
+#[test]
+fn short_bar1_recovers_when_publishing_its_tail_directory_fails() {
+    let (plan, heap) = heap_at_post_load();
+    let mut io = Recorder {
+        heap,
+        bar0: Vec::new(),
+        bar2: Vec::new(),
+        levels: Vec::new(),
+        next_bar2: 0,
+        fault: Some(Fault::Copy(0x3000)),
+        copies: BTreeMap::new(),
+    };
+    let mut space = Space::new(Inputs {
+        aperture: 64 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    space.instance_block_zero(&mut io, &plan).unwrap();
+    assert_eq!(space.init(&mut io, &plan), Err(NvStatus::NOT_SUPPORTED));
+    assert_eq!(space.root(), None);
+    assert!(!space.is_bound());
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    assert!(space.is_bound());
+}
+
+#[test]
+fn short_bar1_releases_a_tail_page_after_preparation_errors() {
+    let (plan, heap) = heap_at_post_load();
+    let offset = 0x4000;
+    let entry = plan.entry_offset(u64::from(offset)).unwrap();
+    for fault in [
+        Fault::Placement(offset),
+        Fault::Copy(entry),
+        Fault::Fill(offset),
+        Fault::FlushAfterFill(offset),
+    ] {
+        let mut io = Recorder {
+            heap,
+            bar0: Vec::new(),
+            bar2: Vec::new(),
+            levels: Vec::new(),
+            next_bar2: 0,
+            fault: Some(fault),
+            copies: BTreeMap::new(),
+        };
+        let mut space = Space::new(Inputs {
+            aperture: 64 << 20,
+            instance_block: plan.bar1_instance_block(),
+            mailbox: false,
+        });
+        space.instance_block_zero(&mut io, &plan).unwrap();
+        assert_eq!(space.init(&mut io, &plan), Err(NvStatus::NOT_SUPPORTED));
+        assert_eq!(space.root(), None);
+        assert!(!space.is_bound());
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+        if fault != Fault::Placement(offset) {
+            assert_eq!(io.copies[&entry], bar2_setup::SPARSE_PTE.to_le_bytes());
+        }
+        assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+        space.destroy(&mut io, &plan).unwrap();
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
+}
+
+#[test]
+fn full_bar1_can_retry_publishing_a_directory_after_a_write_error() {
+    let (plan, heap) = heap_at_post_load();
+    let mut io = Recorder {
+        heap,
+        bar0: Vec::new(),
+        bar2: Vec::new(),
+        levels: Vec::new(),
+        next_bar2: 0,
+        fault: None,
+        copies: BTreeMap::new(),
+    };
+    let mut space = Space::new(Inputs {
+        aperture: 32 << 30,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    space.instance_block_zero(&mut io, &plan).unwrap();
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    let entry = space.upper_level(2).unwrap().bar2;
+    io.fault = Some(Fault::Copy(entry));
+    let mapping = Mapping {
+        address: 0,
+        bytes: SLOT,
+        page: PageSize::Huge,
+        downward: false,
+        read_only: false,
+    };
+    assert_eq!(
+        space.map(&mut io, &plan, mapping),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    assert_eq!(space.directory_at(0), None);
+    assert_eq!(io.copies[&entry], SPARSE.to_le_bytes());
+    assert_eq!(space.map(&mut io, &plan, mapping), Ok(Ok(SLOT)));
+    let at = space.directory_at(0).unwrap();
+    let level = space.directory_level(at).unwrap();
+    assert_eq!(
+        io.copies[&entry],
+        bar2_setup::directory_pointer(level.address).to_le_bytes()
+    );
+    space.destroy(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+}
+
+#[test]
 fn inputs_and_refusals() {
     assert_eq!(aperture_bytes(32 << 30, None), 32 << 30);
     assert_eq!(aperture_bytes(32 << 30, Some(0)), 32 << 30);
@@ -786,6 +994,8 @@ fn inputs_and_refusals() {
         bar2: Vec::new(),
         levels: Vec::new(),
         next_bar2: 0,
+        fault: None,
+        copies: BTreeMap::new(),
     };
     // An aperture beyond one page of 512 MiB entries.
     assert_eq!(
@@ -857,6 +1067,8 @@ fn the_space_fits_kernel_storage() {
         bar2: Vec::new(),
         levels: Vec::new(),
         next_bar2: 0,
+        fault: None,
+        copies: BTreeMap::new(),
     };
     assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
     assert_eq!(space.set_inputs(inputs), Err(NvStatus::INVALID_ARGUMENT));

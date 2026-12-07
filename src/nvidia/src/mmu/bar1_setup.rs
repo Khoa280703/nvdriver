@@ -69,8 +69,9 @@
 //! `(page >> 12) << 8 | 1`, with bit 6 for a read-only mapping; a sparse
 //! entry is 8.
 //!
-//! Refused here: an aperture above 256 GiB or not a multiple of 512 MiB
-//! (the original then makes a lowest directory for the last part [E]), a GPU
+//! A partial 512 MiB directory is populated only up to the end of the aperture.
+//! Apertures requiring a partial 2 MiB entry and those above 256 GiB are
+//! refused here, as are requests for a GPU
 //! marked lost or in reset (GPU+917, +918, +926: the original then skips the
 //! bind wait [A] and its flushes and invalidates change too [E]), more than `DIRECTORIES` lowest directories, `TABLES` slots with
 //! tables, `MAPPINGS` mappings or sixteen tables of 64 KiB pages; memory
@@ -531,7 +532,7 @@ impl Space {
     fn check_inputs(&self) -> Result<(), NvStatus> {
         let inputs = self.inputs;
         let reserved = if inputs.mailbox { MAILBOX_BYTES } else { 0 };
-        if inputs.aperture & (DIRECTORY - 1) != 0
+        if inputs.aperture & (SLOT - 1) != 0
             || inputs.instance_block & (PAGE - 1) != 0
             || inputs.aperture > APERTURE_LIMIT
             || inputs.aperture < reserved + GROUP + PAGE
@@ -587,11 +588,32 @@ impl Space {
             Ok(address) => address,
             Err(status) => return Ok(Err(status)),
         };
-        let bar2 = io.bar2_place(PAGE as u32)?;
-        bar2_map(io, plan, bar2, address)?;
-        io.bar2_fill(bar2, 0, PAGE as u32)?;
+        let bar2 = match io.bar2_place(PAGE as u32) {
+            Ok(bar2) => bar2,
+            Err(status) => {
+                io.release_level(address)?;
+                return Err(status);
+            }
+        };
+        let level = Level { address, bar2 };
+        let prepare = bar2_map(io, plan, bar2, address)
+            .and_then(|()| io.bar2_fill(bar2, 0, PAGE as u32))
+            .and_then(|()| unmap_kept(io, plan));
+        if let Err(status) = prepare {
+            Self::discard_level(io, plan, level)?;
+            return Err(status);
+        }
+        Ok(Ok(level))
+    }
+
+    /// Revoke a BAR2 mapping before giving its framebuffer page back.
+    fn discard_level<I: Io>(io: &mut I, plan: &Plan, level: Level) -> Result<(), NvStatus> {
+        let entry = plan.entry_offset(u64::from(level.bar2)).map_err(status)?;
+        io.bar2_copy_to(entry, &bar2_setup::SPARSE_PTE.to_le_bytes())?;
         unmap_kept(io, plan)?;
-        Ok(Ok(Level { address, bar2 }))
+        bar2_setup::invalidate_bar(io, plan).map_err(status)?;
+        io.bar2_drop(level.bar2, PAGE as u32)?;
+        io.release_level(level.address)
     }
 
     fn copy_run<I: Io>(
@@ -701,9 +723,25 @@ impl Space {
             )?;
         }
         let lowest = self.upper_level(2)?;
-        let entries = self.inputs.aperture.div_ceil(DIRECTORY) as usize;
+        let entries = (self.inputs.aperture / DIRECTORY) as usize;
         Self::copy_run(io, plan, lowest.bar2, &SPARSE.to_le_bytes(), entries)?;
         self.created = true;
+        let tail_slots = (self.inputs.aperture % DIRECTORY / SLOT) as usize;
+        if tail_slots != 0 {
+            match self.init_tail_directory(io, plan, entries as u16, tail_slots) {
+                Ok(NvStatus::OK) => {}
+                failure => {
+                    if self.failed {
+                        return failure;
+                    }
+                    if let Err(status) = self.destroy(io, plan) {
+                        self.failed = true;
+                        return Err(status);
+                    }
+                    return failure;
+                }
+            }
+        }
         if self.inputs.mailbox {
             let limit = self.heap_limit().min(MAILBOX_LIMIT - 1);
             let va = self
@@ -1156,43 +1194,91 @@ impl Space {
         Ok(())
     }
 
-    /// A new lowest directory for `span`: what the range does not cover
-    /// stays sparse (the slots below it, the groups around it in a slot it
-    /// covers in part, the slots above it).
+    /// Make the usable slots of the partial directory sparse; the rest stay invalid.
+    fn init_tail_directory<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+        index: u16,
+        slots: usize,
+    ) -> Result<NvStatus, NvStatus> {
+        let at = match self.allocate_directory(io, plan, index)? {
+            Ok(at) => at,
+            Err(status) => return Ok(status),
+        };
+        for slot in 0..slots {
+            self.set_slot(at, slot, true, false, false);
+        }
+        let level = self.directory_level(at)?;
+        Self::copy_run(io, plan, level.bar2, &wide(SPARSE), slots)?;
+        Ok(NvStatus::OK)
+    }
+
+    fn allocate_directory<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+        index: u16,
+    ) -> Result<Result<usize, NvStatus>, NvStatus> {
+        let at = self
+            .directories
+            .iter()
+            .position(|directory| !directory.present)
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        let lowest = self.upper_level(2)?;
+        let level = match Self::level(io, plan)? {
+            Ok(level) => level,
+            Err(status) => return Ok(Err(status)),
+        };
+        let entry = lowest.bar2 + u32::from(index) * 8;
+        let pointer = bar2_setup::directory_pointer(level.address).to_le_bytes();
+        if let Err(status) = Self::copy_run(io, plan, entry, &pointer, 1) {
+            // A failed write or flush may have reached hardware. Leave the
+            // slot in its previous state before releasing the detached page.
+            let previous = if u64::from(index) < self.inputs.aperture / DIRECTORY {
+                SPARSE
+            } else {
+                0
+            };
+            let cleanup = Self::copy_run(io, plan, entry, &previous.to_le_bytes(), 1)
+                .and_then(|()| {
+                    if self.is_bound() {
+                        self.commit(io, plan)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .and_then(|()| Self::discard_level(io, plan, level));
+            if let Err(cleanup_status) = cleanup {
+                self.failed = true;
+                return Err(cleanup_status);
+            }
+            return Err(status);
+        }
+        let directory = &mut self.directories[at];
+        directory.present = true;
+        directory.index = index;
+        directory.level = level;
+        for word in 0..4 {
+            directory.sparse[word] = 0;
+            directory.huge[word] = 0;
+            directory.tabled[word] = 0;
+        }
+        Ok(Ok(at))
+    }
+
+    /// A new lowest directory for a mapping. Keep the slots around it sparse.
     fn new_directory<I: Io>(
         &mut self,
         io: &mut I,
         plan: &Plan,
         span: Span,
     ) -> Result<Result<usize, NvStatus>, NvStatus> {
-        let lowest = self.upper_level(2)?;
-        let level = match Self::level(io, plan)? {
-            Ok(level) => level,
+        let at = match self.allocate_directory(io, plan, span.directory)? {
+            Ok(at) => at,
             Err(status) => return Ok(Err(status)),
         };
-        Self::copy_run(
-            io,
-            plan,
-            lowest.bar2 + u32::from(span.directory) * 8,
-            &bar2_setup::directory_pointer(level.address).to_le_bytes(),
-            1,
-        )?;
-        let at = self
-            .directories
-            .iter()
-            .position(|directory| !directory.present)
-            .ok_or(NvStatus::NOT_SUPPORTED)?;
-        {
-            let directory = &mut self.directories[at];
-            directory.present = true;
-            directory.index = span.directory;
-            directory.level = level;
-            for word in 0..4 {
-                directory.sparse[word] = 0;
-                directory.huge[word] = 0;
-                directory.tabled[word] = 0;
-            }
-        }
+        let level = self.directory_level(at)?;
         Self::copy_run(io, plan, level.bar2, &wide(SPARSE), span.first_slot)?;
         for slot in 0..SLOTS {
             if slot < span.first_slot || slot > span.last_slot {
