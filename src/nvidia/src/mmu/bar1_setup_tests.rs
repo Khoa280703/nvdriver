@@ -607,6 +607,7 @@ enum Fault {
     InvalidateQueue,
     InvalidateAck,
     LostMmu,
+    BusFlushWrite,
     BusyBind,
     BusyBindOnce,
     FillThenRevokeFailure(u32, u32),
@@ -641,6 +642,10 @@ impl bar2_setup::Io for Recorder {
         Ok(value)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if offset == FLUSH && self.fault == Some(Fault::BusFlushWrite) {
+            self.fault = None;
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         self.bar0.push(format!("W {offset:x} {value:x}"));
         Ok(())
     }
@@ -1185,14 +1190,11 @@ fn short_bar1_does_not_publish_identity_without_invalidation() {
         );
         assert!(!space.in_use());
         io.fault = Some(Fault::BusyBind);
-        assert_eq!(
-            space.retire_identity(&mut io, &plan),
-            Err(bar2_setup::TIMEOUT)
-        );
+        assert_eq!(space.retire(&mut io, &plan), Err(bar2_setup::TIMEOUT));
         assert!(space.root().is_some());
         assert_ne!(io.heap.free_ranges(), heap.free_ranges());
         io.fault = Some(Fault::BusyBindOnce);
-        space.retire_identity(&mut io, &plan).unwrap();
+        space.retire(&mut io, &plan).unwrap();
         assert_eq!(io.heap.free_ranges(), heap.free_ranges());
     }
 }
@@ -1225,7 +1227,7 @@ fn bound_bar1_directory_rollback_keeps_page_until_detach() {
     assert!(space.directory_at(0).is_some());
     assert_ne!(io.heap.free_ranges(), before.free_ranges());
     io.fault = None;
-    space.retire_identity(&mut io, &plan).unwrap();
+    space.retire(&mut io, &plan).unwrap();
     assert_eq!(io.heap.free_ranges(), heap.free_ranges());
 }
 
@@ -1251,7 +1253,7 @@ fn short_bar1_bind_timeout_disallows_repeated_init() {
     assert!(space.root().is_some());
     assert_eq!(space.init(&mut io, &plan), Err(NvStatus::NOT_SUPPORTED));
     io.fault = None;
-    space.retire_identity(&mut io, &plan).unwrap();
+    space.retire(&mut io, &plan).unwrap();
     assert_eq!(io.heap.free_ranges(), heap.free_ranges());
 }
 
@@ -1279,8 +1281,65 @@ fn short_bar1_retirement_recovers_a_page_whose_prepare_and_revoke_failed() {
     assert!(space.pending_level_present);
     assert_eq!(space.pending_level.bar2, slot);
     assert_ne!(io.heap.free_ranges(), heap.free_ranges());
-    space.retire_identity(&mut io, &plan).unwrap();
+    space.retire(&mut io, &plan).unwrap();
     assert!(!space.pending_level_present);
     assert_eq!(io.copies[&entry], bar2_setup::SPARSE_PTE.to_le_bytes());
     assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+}
+
+#[test]
+fn destroy_reclaims_small_tables_and_shared_pieces_after_failed_commit() {
+    let (plan, heap) = heap_at_post_load();
+    for aperture in [64 << 20, 32 << 30] {
+        let mut io = Recorder {
+            heap,
+            bar0: Vec::new(),
+            bar2: Vec::new(),
+            levels: Vec::new(),
+            next_bar2: 0,
+            fault: None,
+            copies: BTreeMap::new(),
+        };
+        let mut space = Space::new(Inputs {
+            aperture,
+            instance_block: plan.bar1_instance_block(),
+            mailbox: false,
+        });
+        assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+        let big = Mapping {
+            address: 0,
+            bytes: GROUP,
+            page: PageSize::Big,
+            downward: false,
+            read_only: false,
+        };
+        assert!(space.map(&mut io, &plan, big).unwrap().is_ok());
+        let small = Mapping {
+            page: PageSize::Small,
+            bytes: PAGE,
+            ..big
+        };
+        io.fault = Some(Fault::BusFlushWrite);
+        assert_eq!(
+            space.map(&mut io, &plan, small),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert!(space
+            .tables
+            .iter()
+            .any(|tables| tables.present && tables.has_small));
+        assert!(space.pieces.present);
+        assert_ne!(space.pieces.mapped, 0);
+        assert_eq!(
+            space.map(&mut io, &plan, small),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        let allocated = io.heap;
+        io.fault = Some(Fault::BusyBind);
+        assert_eq!(space.destroy(&mut io, &plan), Err(bar2_setup::TIMEOUT));
+        assert_eq!(io.heap.free_ranges(), allocated.free_ranges());
+        io.fault = None;
+        space.destroy(&mut io, &plan).unwrap();
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
 }

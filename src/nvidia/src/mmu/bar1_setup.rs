@@ -645,12 +645,16 @@ impl Space {
 
     /// Revoke a BAR2 mapping before giving its framebuffer page back.
     fn discard_level<I: Io>(io: &mut I, plan: &Plan, level: Level) -> Result<(), NvStatus> {
-        let entry = plan.entry_offset(u64::from(level.bar2)).map_err(status)?;
+        Self::revoke_level_mapping(io, plan, level.bar2)?;
+        io.release_level(level.address)
+    }
+
+    fn revoke_level_mapping<I: Io>(io: &mut I, plan: &Plan, offset: u32) -> Result<(), NvStatus> {
+        let entry = plan.entry_offset(u64::from(offset)).map_err(status)?;
         io.bar2_copy_to(entry, &bar2_setup::SPARSE_PTE.to_le_bytes())?;
         unmap_kept(io, plan)?;
         bar2_setup::invalidate_bar(io, plan).map_err(status)?;
-        io.bar2_drop(level.bar2, PAGE as u32)?;
-        io.release_level(level.address)
+        io.bar2_drop(offset, PAGE as u32)
     }
 
     fn copy_run<I: Io>(
@@ -996,9 +1000,12 @@ impl Space {
         let piece = self.pieces.free[usize::from(self.pieces.free_count)];
         if self.pieces.mapped >> piece & 1 == 0 {
             let bar2 = io.bar2_place(PAGE as u32)?;
-            bar2_map(io, plan, bar2, self.pieces.address)?;
             self.pieces.bar2[usize::from(piece)] = bar2;
             self.pieces.mapped |= 1 << piece;
+            if let Err(status) = bar2_map(io, plan, bar2, self.pieces.address) {
+                self.failed = true;
+                return Err(status);
+            }
         }
         let level = self.piece_level(piece)?;
         io.bar2_fill(level.bar2, 0, PIECE_BYTES)?;
@@ -1477,6 +1484,9 @@ impl Space {
                             return Ok(Err(status));
                         }
                     };
+                    tables.has_small = true;
+                    tables.small = small;
+                    self.put_tables(number, tables);
                     Self::copy_run(
                         io,
                         plan,
@@ -1495,8 +1505,6 @@ impl Space {
                         )?;
                         tables.small_sparse = !set;
                     }
-                    tables.has_small = true;
-                    tables.small = small;
                     small
                 }
             };
@@ -1707,7 +1715,10 @@ impl Space {
     /// Mappings that still exist are removed first, lowest address first,
     /// as the destructor does (it logs each one).
     pub fn destroy<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
-        if !self.created || self.failed {
+        if self.failed {
+            return self.retire(io, plan);
+        }
+        if !self.created {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         if self
@@ -1806,12 +1817,10 @@ impl Space {
         Ok(())
     }
 
-    /// Retire the runtime's huge-page tree only after BAR1 is detached.
-    /// Keep each page tracked until its BAR2 mapping has also been revoked.
-    pub fn retire_identity<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
-        if self.pieces.present || self.tables.iter().any(|table| table.present) {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
+    /// Detach BAR1 before freeing the tree, including an incompletely installed map.
+    /// Keep each page tracked until its BAR2 mappings have also been revoked.
+    pub fn retire<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
+        self.failed = true;
         unbind(io)?;
         io.write_combine_flush();
         wait_for_bind_idle(io)?;
@@ -1823,6 +1832,22 @@ impl Space {
         if self.pending_level_present {
             Self::discard_level(io, plan, self.pending_level)?;
             self.pending_level_present = false;
+        }
+        for tables in self.tables.iter_mut().filter(|tables| tables.present) {
+            if let Some(small) = tables.small() {
+                Self::discard_level(io, plan, small)?;
+            }
+            tables.present = false;
+        }
+        if self.pieces.present {
+            for piece in 0..PIECES {
+                if self.pieces.mapped & (1 << piece) != 0 {
+                    Self::revoke_level_mapping(io, plan, self.pieces.bar2[piece])?;
+                    self.pieces.mapped &= !(1 << piece);
+                }
+            }
+            io.release_level(self.pieces.address)?;
+            self.pieces.present = false;
         }
         for directory in self
             .directories

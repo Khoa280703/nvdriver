@@ -594,40 +594,42 @@ pub(crate) fn run(
         if compared != Ok(true) {
             result = RESULT_COMPARE;
         }
-        let unmapped = space.unmap(&mut io, plan, va);
-        note(
-            NOTE_UNMAP,
-            match unmapped {
-                Ok(status) => status.0,
-                Err(status) => failure(status),
-            },
-        );
-        note(
-            NOTE_STAGE,
-            STAGE_UNMAP | u32::from(unmapped != Ok(NvStatus::OK)),
-        );
-        if unmapped != Ok(NvStatus::OK) && result == RESULT_PASS {
-            result = RESULT_TEARDOWN;
+        if !space.has_partial_directory() {
+            let unmapped = space.unmap(&mut io, plan, va);
+            note(
+                NOTE_UNMAP,
+                match unmapped {
+                    Ok(status) => status.0,
+                    Err(status) => failure(status),
+                },
+            );
+            note(
+                NOTE_STAGE,
+                STAGE_UNMAP | u32::from(unmapped != Ok(NvStatus::OK)),
+            );
+            if unmapped != Ok(NvStatus::OK) && result == RESULT_PASS {
+                result = RESULT_TEARDOWN;
+            }
         }
     }
-    // KernelBus PreUnload: the space, when one exists, then the unbind. The
-    // unbind is attempted whatever happened before.
-    if space.root().is_some() {
-        let destroyed = space.destroy(&mut io, plan);
-        note(
-            NOTE_DESTROY,
-            match destroyed {
-                Ok(()) => 0,
-                Err(status) => failure(status),
-            },
-        );
-        note(NOTE_STAGE, STAGE_DESTROY | u32::from(destroyed.is_err()));
-        if destroyed.is_err() && result == RESULT_PASS {
-            result = RESULT_TEARDOWN;
+    let unbound = if space.has_partial_directory() {
+        let retired = space.retire(&mut io, plan);
+        note(NOTE_DESTROY, retired.err().map_or(0, failure));
+        retired
+    } else {
+        // KernelBus PreUnload on aligned apertures destroys the space before unbind.
+        if space.root().is_some() {
+            let destroyed = space.destroy(&mut io, plan);
+            note(NOTE_DESTROY, destroyed.err().map_or(0, failure));
+            note(NOTE_STAGE, STAGE_DESTROY | u32::from(destroyed.is_err()));
+            if destroyed.is_err() && result == RESULT_PASS {
+                result = RESULT_TEARDOWN;
+            }
         }
-    }
-    let unbound = bar1_setup::unbind(&mut io);
-    space.unbound();
+        let unbound = bar1_setup::unbind(&mut io);
+        space.unbound();
+        unbound
+    };
     note(NOTE_STAGE, STAGE_UNBIND | u32::from(unbound.is_err()));
     match io.registers.read32(bar1_setup::BAR1_BLOCK) {
         Ok(block) => {
@@ -819,7 +821,7 @@ pub(crate) fn run_runtime_hold(
         let _ = space.destroy(&mut io, plan);
         let _ = bar1_setup::unbind(&mut io);
         space.unbound();
-    } else if let Err(status) = space.retire_identity(&mut io, plan) {
+    } else if let Err(status) = space.retire(&mut io, plan) {
         // Leave any unconfirmed page in the pool and still revoke the BAR2 slots.
         io.note(NOTE_STAGE, STAGE_UNBIND | 1);
         io.note(NOTE_DESTROY, status.0);
