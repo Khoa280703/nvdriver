@@ -48,8 +48,17 @@ if [ "$UNLOAD" = "1" ]; then
           echo "WARN: fuser is missing or cannot see open files, so open clients cannot be checked; $m stays loaded and its GPUs stay bound until the next boot (install psmisc and run ./uninstall.sh again)." >&2
           continue
         fi
+        client_nodes=(/dev/nvidia*)
+        # With stock loaded and our major-195 RM nodes disabled, stock RM clients
+        # do not hold nvdriver devices. Keep checking conventional UVM and modeset
+        # names because their providers are independent of the RM parameter.
+        if grep -q '^nvidia ' <<<"$module_list" &&
+            read -r compat_major 2>/dev/null < /sys/module/nvidia_rs/parameters/compat_chardev_major &&
+            [ "$compat_major" = N ]; then
+          client_nodes=(/dev/nvidia-rs* /dev/nvidia-uvm* /dev/nvidia-modeset)
+        fi
         # A process with a device node open is a real client: leave its GPUs bound.
-        if sudo fuser -s /dev/nvidia* 2>/dev/null; then
+        if sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
           echo "WARN: $m has open clients and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
           continue
         fi
@@ -64,7 +73,7 @@ if [ "$UNLOAD" = "1" ]; then
         done
         # The check above and the unbind are separate steps, so a program can open a GPU node
         # between them; the unbind then removes that GPU under it. Name that loss.
-        if [ ${#unbound[@]} -gt 0 ] && sudo fuser -s /dev/nvidia* 2>/dev/null; then
+        if [ ${#unbound[@]} -gt 0 ] && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
           echo "WARN: a program opened a GPU node during uninstall and has lost its GPU (sudo fuser -v /dev/nvidia*); restart it after the module is reloaded." >&2
         fi
         if ! sudo rmmod "$m" 2>/dev/null; then

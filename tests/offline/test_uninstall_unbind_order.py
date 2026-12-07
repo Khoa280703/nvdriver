@@ -30,6 +30,11 @@ sudo() {
         systemctl) printf 'service:%s\n' "$*" >> /work/events ;;
         fuser)
             if [ "$3" = /dev/null ]; then [ "$FUSER_MISSING" != 1 ]
+            elif [ "$FUSER_STOCK_RM" = 1 ]; then
+                for node in "${@:3}"; do
+                    case "$node" in /dev/nvidiactl|'/dev/nvidia*') return 0 ;; esac
+                done
+                return 1
             elif [ "$FUSER_LATE" = 1 ]; then grep -q '^unbind:' /work/events
             else [ "$FUSER_BUSY" = 1 ]; fi ;;
         tee)
@@ -73,12 +78,17 @@ class UninstallUnbindOrder(unittest.TestCase):
     def exercise(self, modules=MODULES, devices=('0000:01:00.0', '0000:02:00.0'),
                  unload='1', fail_unbind='0', fail_rmmod='', dangling=False,
                  fuser_busy='0', fail_bind='0', fuser_missing='0', fuser_late='0',
-                 stop_persistenced=None, fail_initial_lsmod='0'):
+                 stop_persistenced=None, fail_initial_lsmod='0', compat_chardev=None,
+                 fuser_stock_rm='0'):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
             driver.mkdir(parents=True)
             (work / 'etc').mkdir()
+            if compat_chardev is not None:
+                params = work / 'sys/module/nvidia_rs/parameters'
+                params.mkdir(parents=True)
+                (params / 'compat_chardev_major').write_text(compat_chardev + '\n')
             for bdf in devices:
                 (driver / bdf).mkdir()
             # Similar-looking names and a stale symlink must not be unbound.
@@ -105,6 +115,7 @@ class UninstallUnbindOrder(unittest.TestCase):
                        '--setenv', 'FAIL_UNBIND', fail_unbind,
                        '--setenv', 'FAIL_RMMOD', fail_rmmod,
                        '--setenv', 'FUSER_BUSY', fuser_busy,
+                       '--setenv', 'FUSER_STOCK_RM', fuser_stock_rm,
                        '--setenv', 'FAIL_BIND', fail_bind,
                        '--setenv', 'FUSER_MISSING', fuser_missing,
                        '--setenv', 'FUSER_LATE', fuser_late,
@@ -147,6 +158,27 @@ class UninstallUnbindOrder(unittest.TestCase):
                                     stop_persistenced=False)
         self.assertEqual(ops, [])
         self.assertIn('nvidia_rs has open clients', stderr)
+
+    def test_stock_holder_does_not_block_private_nvdriver_unload(self):
+        ops, stderr = self.exercise(modules=[CORE, 'nvidia'], devices=(),
+                                    compat_chardev='N', fuser_stock_rm='1',
+                                    stop_persistenced=False)
+        self.assertEqual(ops, ['rmmod:nvidia_rs'])
+        self.assertNotIn('nvidia_rs has open clients', stderr)
+
+    def test_private_nvdriver_holder_still_blocks_mixed_driver_unload(self):
+        ops, stderr = self.exercise(modules=[CORE, 'nvidia'], compat_chardev='N',
+                                    fuser_busy='1', stop_persistenced=False)
+        self.assertEqual(ops, [])
+        self.assertIn('nvidia_rs has open clients', stderr)
+
+    def test_mixed_driver_unload_keeps_broad_check_when_compat_is_possible(self):
+        for compat in ('Y', None):
+            with self.subTest(compat=compat):
+                ops, stderr = self.exercise(modules=[CORE, 'nvidia'], compat_chardev=compat,
+                                            fuser_stock_rm='1', stop_persistenced=False)
+                self.assertEqual(ops, [])
+                self.assertIn('nvidia_rs has open clients', stderr)
 
     def test_nvdriver_only_stops_persistence_service(self):
         self.exercise(modules=[CORE, 'nvidia_uvm'], stop_persistenced=True)
