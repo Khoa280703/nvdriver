@@ -601,6 +601,8 @@ R fa9000;W 208 7ffffffff;W 204 7;W 200 fdf77c00;R fa9000;R fa9000;R fa9000";
 enum Fault {
     Placement(u32),
     Copy(u32),
+    CopyPersistent(u32),
+    Allocate(usize),
     Fill(u32),
     FlushAfterFill(u32),
     Flush,
@@ -681,6 +683,9 @@ impl bar2_setup::Io for Recorder {
 }
 impl Io for Recorder {
     fn bar2_copy_to(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        if self.fault == Some(Fault::CopyPersistent(offset)) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         if self.fault == Some(Fault::Copy(offset)) {
             self.fault = None;
             return Err(NvStatus::NOT_SUPPORTED);
@@ -706,7 +711,7 @@ impl Io for Recorder {
         if let Some(Fault::FillThenRevokeFailure(fill, entry)) = self.fault
             && fill == offset
         {
-            self.fault = Some(Fault::Copy(entry));
+            self.fault = Some(Fault::CopyPersistent(entry));
             return Err(NvStatus::NOT_SUPPORTED);
         }
         if self.fault == Some(Fault::Fill(offset)) {
@@ -724,6 +729,10 @@ impl Io for Recorder {
         Ok(())
     }
     fn allocate_level(&mut self, _: LevelRequest) -> Result<Result<u64, NvStatus>, NvStatus> {
+        if self.fault == Some(Fault::Allocate(self.levels.len())) {
+            self.fault = None;
+            return Ok(Err(NvStatus(0x51)));
+        }
         let level = self.heap.allocate(placement::PAGE_LEVEL_REQUEST).unwrap();
         self.levels.push(level.address);
         Ok(Ok(level.address))
@@ -1281,6 +1290,7 @@ fn short_bar1_retirement_recovers_a_page_whose_prepare_and_revoke_failed() {
     assert!(space.pending_level_present);
     assert_eq!(space.pending_level.bar2, slot);
     assert_ne!(io.heap.free_ranges(), heap.free_ranges());
+    io.fault = None;
     space.retire(&mut io, &plan).unwrap();
     assert!(!space.pending_level_present);
     assert_eq!(io.copies[&entry], bar2_setup::SPARSE_PTE.to_le_bytes());
@@ -1342,4 +1352,81 @@ fn destroy_reclaims_small_tables_and_shared_pieces_after_failed_commit() {
         space.destroy(&mut io, &plan).unwrap();
         assert_eq!(io.heap.free_ranges(), heap.free_ranges());
     }
+}
+
+#[test]
+fn short_bar1_prebind_allocation_failure_revokes_upper_bar2_slots() {
+    let (plan, heap) = heap_at_post_load();
+    let mut io = Recorder {
+        heap,
+        bar0: Vec::new(),
+        bar2: Vec::new(),
+        levels: Vec::new(),
+        next_bar2: 0,
+        fault: Some(Fault::Allocate(2)),
+        copies: BTreeMap::new(),
+    };
+    let mut space = Space::new(Inputs {
+        aperture: 64 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    space.instance_block_zero(&mut io, &plan).unwrap();
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus(0x51)));
+    assert_eq!(space.root(), None);
+    assert!(!io.bar0.iter().any(|entry| entry.starts_with("W 1704 ")));
+    for slot in [0x1000, 0x2000] {
+        let entry = plan.entry_offset(slot).unwrap();
+        assert_eq!(io.copies[&entry], bar2_setup::SPARSE_PTE.to_le_bytes());
+    }
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    space.retire(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+}
+
+#[test]
+fn small_table_pointer_write_failure_blocks_mapping_retry() {
+    let (plan, heap) = heap_at_post_load();
+    let mut io = Recorder {
+        heap,
+        bar0: Vec::new(),
+        bar2: Vec::new(),
+        levels: Vec::new(),
+        next_bar2: 0,
+        fault: None,
+        copies: BTreeMap::new(),
+    };
+    let mut space = Space::new(Inputs {
+        aperture: 64 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    let directory = space
+        .directory_level(space.directory_at(0).unwrap())
+        .unwrap();
+    let small = Mapping {
+        address: 0,
+        bytes: PAGE,
+        page: PageSize::Small,
+        downward: false,
+        read_only: false,
+    };
+    io.fault = Some(Fault::Copy(directory.bar2));
+    assert_eq!(
+        space.map(&mut io, &plan, small),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    assert!(io.fault.is_none());
+    assert!(space
+        .tables
+        .iter()
+        .any(|tables| tables.present && tables.has_small));
+    assert_eq!(
+        space.map(&mut io, &plan, small),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    space.retire(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
 }

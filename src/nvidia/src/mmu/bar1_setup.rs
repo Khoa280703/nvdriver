@@ -748,6 +748,39 @@ impl Space {
                 Err(NvStatus::NOT_SUPPORTED)
             };
         }
+        let prepared = self.prepare_bind(io, plan);
+        if prepared != Ok(NvStatus::OK) {
+            if self.has_partial_directory() {
+                // BAR1 has not seen this tree; only the BAR2 mappings must be revoked.
+                self.failed = true;
+                self.reclaim_tree(io, plan)?;
+                self.failed = false;
+            }
+            return prepared;
+        }
+        if let Err(status) = io.write32(BAR1_BLOCK, bind_word(self.inputs.instance_block)) {
+            self.failed = true;
+            return Err(status);
+        }
+        io.write_combine_flush();
+        if let Err(status) = wait_for_bind_idle(io) {
+            if self.has_partial_directory() {
+                self.failed = true;
+            } else if status == bar2_setup::TIMEOUT {
+                // kbusDestroyBar1 _nv039357rm; the register keeps its value.
+                self.destroy(io, plan)?;
+            }
+            return if status == bar2_setup::TIMEOUT {
+                Ok(status)
+            } else {
+                Err(status)
+            };
+        }
+        self.bound = true;
+        Ok(NvStatus::OK)
+    }
+
+    fn prepare_bind<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<NvStatus, NvStatus> {
         // The root: a zeroed page whose four entries are cleared again.
         let root = match self.level(io, plan)? {
             Ok(root) => root,
@@ -761,7 +794,9 @@ impl Space {
             let level = match self.level(io, plan)? {
                 Ok(level) => level,
                 Err(status) => {
-                    self.unwind_create(io, plan)?;
+                    if !self.has_partial_directory() {
+                        self.unwind_create(io, plan)?;
+                    }
                     return Ok(status);
                 }
             };
@@ -782,18 +817,9 @@ impl Space {
         self.created = true;
         let tail_slots = (self.inputs.aperture % DIRECTORY / SLOT) as usize;
         if tail_slots != 0 {
-            match self.init_tail_directory(io, plan, entries as u16, tail_slots) {
-                Ok(NvStatus::OK) => {}
-                failure => {
-                    if self.failed {
-                        return failure;
-                    }
-                    if let Err(status) = self.destroy(io, plan) {
-                        self.failed = true;
-                        return Err(status);
-                    }
-                    return failure;
-                }
+            let status = self.init_tail_directory(io, plan, entries as u16, tail_slots)?;
+            if status != NvStatus::OK {
+                return Ok(status);
             }
         }
         if self.inputs.mailbox {
@@ -821,22 +847,6 @@ impl Space {
         flush_read(io, plan)?;
         flush_read(io, plan)?;
         bus_flush(io)?;
-        io.write32(BAR1_BLOCK, bind_word(self.inputs.instance_block))?;
-        io.write_combine_flush();
-        if let Err(status) = wait_for_bind_idle(io) {
-            if self.has_partial_directory() {
-                self.failed = true;
-            } else if status == bar2_setup::TIMEOUT {
-                // kbusDestroyBar1 _nv039357rm; the register keeps its value.
-                self.destroy(io, plan)?;
-            }
-            return if status == bar2_setup::TIMEOUT {
-                Ok(status)
-            } else {
-                Err(status)
-            };
-        }
-        self.bound = true;
         Ok(NvStatus::OK)
     }
 
@@ -1487,6 +1497,8 @@ impl Space {
                     tables.has_small = true;
                     tables.small = small;
                     self.put_tables(number, tables);
+                    // The table is owned, but the directory write may still fail.
+                    self.failed = true;
                     Self::copy_run(
                         io,
                         plan,
@@ -1505,6 +1517,7 @@ impl Space {
                         )?;
                         tables.small_sparse = !set;
                     }
+                    self.failed = false;
                     small
                 }
             };
@@ -1829,6 +1842,10 @@ impl Space {
             return Err(bar2_setup::TIMEOUT);
         }
         self.bound = false;
+        self.reclaim_tree(io, plan)
+    }
+
+    fn reclaim_tree<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
         if self.pending_level_present {
             Self::discard_level(io, plan, self.pending_level)?;
             self.pending_level_present = false;
