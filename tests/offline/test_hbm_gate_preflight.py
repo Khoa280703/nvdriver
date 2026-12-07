@@ -3,6 +3,7 @@
 
 import contextlib
 import io
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -16,7 +17,7 @@ import hbm_gate
 
 
 class HbmPrewriteTests(unittest.TestCase):
-    def run_gate(self, samples, *, write_error=None):
+    def run_gate(self, samples, *, write_error=None, extra_args=()):
         with tempfile.TemporaryDirectory() as td:
             param = Path(td) / "ndiv"
             param.write_text("65\n")
@@ -42,7 +43,7 @@ class HbmPrewriteTests(unittest.TestCase):
                   mock.patch.object(hbm_gate.time, "sleep"),
                   contextlib.redirect_stdout(io.StringIO()) as stdout,
                   contextlib.redirect_stderr(io.StringIO()) as stderr):
-                rc = hbm_gate.main(["--arch", "ga100", "--ndiv", "67"])
+                rc = hbm_gate.main(["--arch", "ga100", "--ndiv", "67", *extra_args])
             self.assertEqual(param.read_text(), "65\n")
             return rc, events, stdout.getvalue(), stderr.getvalue()
 
@@ -59,7 +60,16 @@ class HbmPrewriteTests(unittest.TestCase):
                 rc, events, stdout, _ = self.run_gate(iter([baseline, sample, sample, baseline]))
                 self.assertEqual(rc, 1)
                 self.assertEqual(events, ["telemetry", "telemetry"])
-                self.assertIn(verdict, stdout)
+                report = json.loads(stdout)
+                self.assertEqual(report["history"][0]["verdict"], verdict)
+                self.assertIsNone(report["restore_ok"])
+
+    def test_read_only_probe_does_not_report_restoration(self):
+        hot = hbm_gate.EccSample(sec_total=0, ded_total=0, gpu_temp_c=90, mem_clock_mhz=1755)
+        rc, events, stdout, _ = self.run_gate(iter([hot]), extra_args=("--no-sysfs",))
+        self.assertEqual(rc, 1)
+        self.assertEqual(events, ["telemetry"])
+        self.assertIsNone(json.loads(stdout)["restore_ok"])
 
     def test_baseline_clock_is_required_before_trying_a_rung(self):
         baseline = hbm_gate.EccSample(sec_total=0, ded_total=0, gpu_temp_c=50)
@@ -73,7 +83,7 @@ class HbmPrewriteTests(unittest.TestCase):
         rc, events, stdout, stderr = self.run_gate(iter([baseline] * 3), write_error=OSError("write failed"))
         self.assertEqual(rc, 1)
         self.assertEqual(events, ["telemetry", "telemetry", 67, 65, "telemetry"])
-        self.assertIn('"restore_ok": true', stdout)
+        self.assertIs(json.loads(stdout)["restore_ok"], True)
         self.assertIn("write failed", stderr)
 
 

@@ -3099,7 +3099,8 @@ def main(argv: Sequence[str]) -> int:
         "workload_only": args.workload_only,
         "workload_gpu_verified": passing_outcome.workload_gpu_verified if (args.workload_only and passing_outcome is not None) else None,
         "probe_error": probe_error,
-        "restore_ok": restore_error is None,
+        # Null means no restore was needed or verified.
+        "restore_ok": (restore_error is None) if clock_write_attempted else None,
         "restore_error": restore_error,
         "history": [asdict(h) for h in history],
     }
