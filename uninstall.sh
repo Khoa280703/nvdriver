@@ -13,6 +13,19 @@ REMOVE_FIRMWARE=${REMOVE_FIRMWARE:-0}
 
 have_systemd() { command -v systemctl >/dev/null 2>&1; }
 
+stock_rm_live() {
+  # lsmod also lists modules that have not completed initialization.
+  local name state dev
+  while read -r name _ _ _ state _; do
+    [ "$name" = nvidia ] && [ "$state" = Live ] || continue
+    for dev in /sys/bus/pci/drivers/nvidia/*:*:*.*; do
+      [ ! -e "$dev" ] || return 0
+    done
+    return 1
+  done < /proc/modules
+  return 1
+}
+
 if [ "$UNLOAD" = "1" ]; then
   echo "== unload =="
   if have_systemd; then
@@ -49,10 +62,10 @@ if [ "$UNLOAD" = "1" ]; then
           continue
         fi
         client_nodes=(/dev/nvidia*)
-        # With stock loaded and our major-195 RM nodes disabled, stock RM clients
-        # do not hold nvdriver devices. Keep checking conventional UVM and modeset
-        # names because their providers are independent of the RM parameter.
-        if grep -q '^nvidia ' <<<"$module_list" &&
+        # Once stock is live and bound it owns the regular and control RM
+        # ranges. Before then, nvdriver may own major 195 even with compat off.
+        # Keep checking conventional UVM and modeset names in either case.
+        if stock_rm_live &&
             read -r compat_major 2>/dev/null < /sys/module/nvidia_rs/parameters/compat_chardev_major &&
             [ "$compat_major" = N ]; then
           client_nodes=(/dev/nvidia-rs* /dev/nvidia-uvm* /dev/nvidia-modeset)

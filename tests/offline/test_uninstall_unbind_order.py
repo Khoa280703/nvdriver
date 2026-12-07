@@ -79,12 +79,16 @@ class UninstallUnbindOrder(unittest.TestCase):
                  unload='1', fail_unbind='0', fail_rmmod='', dangling=False,
                  fuser_busy='0', fail_bind='0', fuser_missing='0', fuser_late='0',
                  stop_persistenced=None, fail_initial_lsmod='0', compat_chardev=None,
-                 fuser_stock_rm='0'):
+                 fuser_stock_rm='0', stock_state='Live', stock_bound=True):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
             driver.mkdir(parents=True)
             (work / 'etc').mkdir()
+            (work / 'proc-modules').write_text(
+                f'nvidia 4096 0 - {stock_state} 0x0\n' if 'nvidia' in modules else '')
+            if 'nvidia' in modules and stock_bound:
+                (work / 'sys/bus/pci/drivers/nvidia/0000:04:00.0').mkdir(parents=True)
             if compat_chardev is not None:
                 params = work / 'sys/module/nvidia_rs/parameters'
                 params.mkdir(parents=True)
@@ -106,6 +110,7 @@ class UninstallUnbindOrder(unittest.TestCase):
                        '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/sbin', '/sbin',
                        '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
                        '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+                       '--ro-bind', str(work / 'proc-modules'), '/proc/modules',
                        '--bind', str(work), '/work', '--ro-bind', str(work / 'sys'), '/sys',
                        '--ro-bind', str(work / 'etc'), '/etc', '--chdir', '/work',
                        '--clearenv', '--setenv', 'PATH', '/usr/bin:/bin',
@@ -171,6 +176,15 @@ class UninstallUnbindOrder(unittest.TestCase):
                                     fuser_busy='1', stop_persistenced=False)
         self.assertEqual(ops, [])
         self.assertIn('nvidia_rs has open clients', stderr)
+
+    def test_mixed_driver_unload_keeps_broad_check_when_stock_ownership_is_unconfirmed(self):
+        for state, bound in (('Loading', True), ('Live', False)):
+            with self.subTest(state=state, bound=bound):
+                ops, stderr = self.exercise(modules=[CORE, 'nvidia'], compat_chardev='N',
+                                            fuser_stock_rm='1', stop_persistenced=False,
+                                            stock_state=state, stock_bound=bound)
+                self.assertEqual(ops, [])
+                self.assertIn('nvidia_rs has open clients', stderr)
 
     def test_mixed_driver_unload_keeps_broad_check_when_compat_is_possible(self):
         for compat in ('Y', None):
