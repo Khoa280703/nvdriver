@@ -367,6 +367,8 @@ pub struct Space {
     /// Root and the two directories below it, as far as they exist.
     upper_count: u8,
     upper: [Level; 3],
+    pending_level: Level,
+    pending_level_present: bool,
     directories: [Directory; DIRECTORIES],
     tables: [Tables; TABLES],
     pieces: Pieces,
@@ -502,6 +504,8 @@ impl Space {
             block: 0,
             upper_count: 0,
             upper: [NO_LEVEL; 3],
+            pending_level: NO_LEVEL,
+            pending_level_present: false,
             directories: [NO_DIRECTORY; DIRECTORIES],
             tables: [NO_TABLES; TABLES],
             pieces: Pieces {
@@ -565,7 +569,7 @@ impl Space {
     }
 
     fn usable(&self) -> Result<(), NvStatus> {
-        if self.failed || !self.created {
+        if self.failed || !self.created || (self.has_partial_directory() && !self.bound) {
             Err(NvStatus::NOT_SUPPORTED)
         } else {
             Ok(())
@@ -605,7 +609,11 @@ impl Space {
     }
 
     /// A zeroed page level, mapped and left mapped.
-    fn level<I: Io>(io: &mut I, plan: &Plan) -> Result<Result<Level, NvStatus>, NvStatus> {
+    fn level<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+    ) -> Result<Result<Level, NvStatus>, NvStatus> {
         let address = match io.allocate_level(LevelRequest::Page)? {
             Ok(address) => address,
             Err(status) => return Ok(Err(status)),
@@ -618,13 +626,20 @@ impl Space {
             }
         };
         let level = Level { address, bar2 };
+        self.pending_level = level;
+        self.pending_level_present = true;
         let prepare = bar2_map(io, plan, bar2, address)
             .and_then(|()| io.bar2_fill(bar2, 0, PAGE as u32))
             .and_then(|()| unmap_kept(io, plan));
         if let Err(status) = prepare {
-            Self::discard_level(io, plan, level)?;
+            if let Err(cleanup) = Self::discard_level(io, plan, level) {
+                self.failed = true;
+                return Err(cleanup);
+            }
+            self.pending_level_present = false;
             return Err(status);
         }
+        self.pending_level_present = false;
         Ok(Ok(level))
     }
 
@@ -714,19 +729,23 @@ impl Space {
         Ok(())
     }
 
-    /// KernelBus+470 _nv039462rm. Returns the original's status: 0, the
-    /// allocator's status, or 0x65 after a bind timeout; in both failures
-    /// the space is gone again as the original leaves it.
+    /// KernelBus+470 _nv039462rm. Returns 0, an allocator status, or 0x65
+    /// for a bind timeout. A partial tree with an unconfirmed bind stays
+    /// tracked for retirement and cannot be reused for a mapping.
     pub fn init<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<NvStatus, NvStatus> {
         self.check_inputs()?;
         if self.failed {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         if self.created {
-            return Ok(NvStatus::OK);
+            return if self.bound {
+                Ok(NvStatus::OK)
+            } else {
+                Err(NvStatus::NOT_SUPPORTED)
+            };
         }
         // The root: a zeroed page whose four entries are cleared again.
-        let root = match Self::level(io, plan)? {
+        let root = match self.level(io, plan)? {
             Ok(root) => root,
             Err(status) => return Ok(status),
         };
@@ -735,7 +754,7 @@ impl Space {
         io.bar2_fill(root.bar2, 0, 32)?;
         unmap_kept(io, plan)?;
         for index in 1..3 {
-            let level = match Self::level(io, plan)? {
+            let level = match self.level(io, plan)? {
                 Ok(level) => level,
                 Err(status) => {
                     self.unwind_create(io, plan)?;
@@ -800,19 +819,20 @@ impl Space {
         bus_flush(io)?;
         io.write32(BAR1_BLOCK, bind_word(self.inputs.instance_block))?;
         io.write_combine_flush();
-        self.bound = true;
-        io.bind_timeout_start();
-        let mut last = NvStatus::OK;
-        while io.read32(BIND_STATUS)? & 3 != 0 {
-            if last == bar2_setup::TIMEOUT {
-                if !self.has_partial_directory() {
-                    // kbusDestroyBar1 _nv039357rm; the register keeps its value.
-                    self.destroy(io, plan)?;
-                }
-                return Ok(bar2_setup::TIMEOUT);
+        if let Err(status) = wait_for_bind_idle(io) {
+            if self.has_partial_directory() {
+                self.failed = true;
+            } else if status == bar2_setup::TIMEOUT {
+                // kbusDestroyBar1 _nv039357rm; the register keeps its value.
+                self.destroy(io, plan)?;
             }
-            last = io.bind_timeout_check();
+            return if status == bar2_setup::TIMEOUT {
+                Ok(status)
+            } else {
+                Err(status)
+            };
         }
+        self.bound = true;
         Ok(NvStatus::OK)
     }
 
@@ -1259,7 +1279,7 @@ impl Space {
             .position(|directory| !directory.present)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
         let lowest = self.upper_level(2)?;
-        let level = match Self::level(io, plan)? {
+        let level = match self.level(io, plan)? {
             Ok(level) => level,
             Err(status) => return Ok(Err(status)),
         };
@@ -1450,7 +1470,7 @@ impl Space {
             let small = match tables.small() {
                 Some(small) => small,
                 None => {
-                    let small = match Self::level(io, plan)? {
+                    let small = match self.level(io, plan)? {
                         Ok(small) => small,
                         Err(status) => {
                             self.put_tables(number, tables);
@@ -1793,12 +1813,17 @@ impl Space {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         unbind(io)?;
+        io.write_combine_flush();
+        wait_for_bind_idle(io)?;
         let block = io.read32(BAR1_BLOCK)?;
-        let bind_status = io.read32(BIND_STATUS)?;
-        if block == u32::MAX || block & 0xb000_0000 != 0 || bind_status & 3 != 0 {
+        if block & 0xb000_0000 != 0 {
             return Err(bar2_setup::TIMEOUT);
         }
         self.bound = false;
+        if self.pending_level_present {
+            Self::discard_level(io, plan, self.pending_level)?;
+            self.pending_level_present = false;
+        }
         for directory in self
             .directories
             .iter_mut()
@@ -1823,6 +1848,24 @@ impl Space {
     /// claim on the bind.
     pub fn unbound(&mut self) {
         self.bound = false;
+    }
+}
+
+fn wait_for_bind_idle<I: Io>(io: &mut I) -> Result<(), NvStatus> {
+    io.bind_timeout_start();
+    let mut last = NvStatus::OK;
+    loop {
+        let status = io.read32(BIND_STATUS)?;
+        if status == u32::MAX {
+            return Err(NvStatus(0xffff));
+        }
+        if status & 3 == 0 {
+            return Ok(());
+        }
+        if last == bar2_setup::TIMEOUT {
+            return Err(last);
+        }
+        last = io.bind_timeout_check();
     }
 }
 

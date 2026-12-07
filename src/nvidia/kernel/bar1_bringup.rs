@@ -820,10 +820,9 @@ pub(crate) fn run_runtime_hold(
         let _ = bar1_setup::unbind(&mut io);
         space.unbound();
     } else if let Err(status) = space.retire_identity(&mut io, plan) {
-        // No runtime is published and pages remain reserved if detach fails.
+        // Leave any unconfirmed page in the pool and still revoke the BAR2 slots.
         io.note(NOTE_STAGE, STAGE_UNBIND | 1);
         io.note(NOTE_DESTROY, status.0);
-        return;
     }
     if io.placed != 0 {
         let mut failed = false;

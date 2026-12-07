@@ -608,6 +608,8 @@ enum Fault {
     InvalidateAck,
     LostMmu,
     BusyBind,
+    BusyBindOnce,
+    FillThenRevokeFailure(u32, u32),
     PublishThenTimeout(u32),
 }
 
@@ -627,6 +629,10 @@ impl bar2_setup::Io for Recorder {
             0x10_0c80 if self.fault == Some(Fault::InvalidateQueue) => 0,
             0x10_0c80 if self.fault == Some(Fault::InvalidateAck) => 0x20_0000,
             BIND_STATUS if self.fault == Some(Fault::BusyBind) => 1,
+            BIND_STATUS if self.fault == Some(Fault::BusyBindOnce) => {
+                self.fault = None;
+                1
+            }
             0x10_0c80 if self.fault == Some(Fault::LostMmu) => u32::MAX,
             0x10_0c80 => 0x20_8001,
             _ => 0,
@@ -692,6 +698,12 @@ impl Io for Recorder {
     }
     fn bar2_fill(&mut self, offset: u32, value: u8, bytes: u32) -> Result<(), NvStatus> {
         assert_eq!(value, 0);
+        if let Some(Fault::FillThenRevokeFailure(fill, entry)) = self.fault
+            && fill == offset
+        {
+            self.fault = Some(Fault::Copy(entry));
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         if self.fault == Some(Fault::Fill(offset)) {
             self.fault = None;
             return Err(NvStatus::NOT_SUPPORTED);
@@ -734,7 +746,11 @@ impl Io for Recorder {
     }
     fn bind_timeout_start(&mut self) {}
     fn bind_timeout_check(&mut self) -> NvStatus {
-        NvStatus::OK
+        if self.fault == Some(Fault::BusyBind) {
+            bar2_setup::TIMEOUT
+        } else {
+            NvStatus::OK
+        }
     }
 }
 impl crate::gpu::registers::RegisterIo for Recorder {
@@ -1175,7 +1191,7 @@ fn short_bar1_does_not_publish_identity_without_invalidation() {
         );
         assert!(space.root().is_some());
         assert_ne!(io.heap.free_ranges(), heap.free_ranges());
-        io.fault = None;
+        io.fault = Some(Fault::BusyBindOnce);
         space.retire_identity(&mut io, &plan).unwrap();
         assert_eq!(io.heap.free_ranges(), heap.free_ranges());
     }
@@ -1210,5 +1226,61 @@ fn bound_bar1_directory_rollback_keeps_page_until_detach() {
     assert_ne!(io.heap.free_ranges(), before.free_ranges());
     io.fault = None;
     space.retire_identity(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+}
+
+#[test]
+fn short_bar1_bind_timeout_disallows_repeated_init() {
+    let (plan, heap) = heap_at_post_load();
+    let mut io = Recorder {
+        heap,
+        bar0: Vec::new(),
+        bar2: Vec::new(),
+        levels: Vec::new(),
+        next_bar2: 0,
+        fault: Some(Fault::BusyBind),
+        copies: BTreeMap::new(),
+    };
+    let mut space = Space::new(Inputs {
+        aperture: 64 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    assert_eq!(space.init(&mut io, &plan), Ok(bar2_setup::TIMEOUT));
+    assert!(!space.is_bound());
+    assert!(space.root().is_some());
+    assert_eq!(space.init(&mut io, &plan), Err(NvStatus::NOT_SUPPORTED));
+    io.fault = None;
+    space.retire_identity(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+}
+
+#[test]
+fn short_bar1_retirement_recovers_a_page_whose_prepare_and_revoke_failed() {
+    let (plan, heap) = heap_at_post_load();
+    let slot = 0x4000;
+    let entry = plan.entry_offset(u64::from(slot)).unwrap();
+    let mut io = Recorder {
+        heap,
+        bar0: Vec::new(),
+        bar2: Vec::new(),
+        levels: Vec::new(),
+        next_bar2: 0,
+        fault: Some(Fault::FillThenRevokeFailure(slot, entry)),
+        copies: BTreeMap::new(),
+    };
+    let mut space = Space::new(Inputs {
+        aperture: 64 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    space.instance_block_zero(&mut io, &plan).unwrap();
+    assert_eq!(space.init(&mut io, &plan), Err(NvStatus::NOT_SUPPORTED));
+    assert!(space.pending_level_present);
+    assert_eq!(space.pending_level.bar2, slot);
+    assert_ne!(io.heap.free_ranges(), heap.free_ranges());
+    space.retire_identity(&mut io, &plan).unwrap();
+    assert!(!space.pending_level_present);
+    assert_eq!(io.copies[&entry], bar2_setup::SPARSE_PTE.to_le_bytes());
     assert_eq!(io.heap.free_ranges(), heap.free_ranges());
 }
