@@ -90,6 +90,18 @@ class HbmPrewriteTests(unittest.TestCase):
             self.assertIn("initial memory clock unavailable", report["probe_error"])
             self.assertEqual(report, json.loads(stdout))
 
+    def test_ladder_stops_and_restores_when_telemetry_is_lost(self):
+        baseline = hbm_gate.EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_clock_mhz=1755)
+        unavailable = hbm_gate.EccSample(available=False)
+        samples = iter([baseline, baseline, baseline, unavailable, *([baseline] * 5)])
+        rc, events, stdout, _ = self.run_gate(samples, extra_args=("--ladder", "70,68,66"))
+        self.assertEqual(rc, 1)
+        self.assertEqual(events, ["telemetry", "telemetry", 70, "telemetry", "telemetry", 65, "telemetry"])
+        report = json.loads(stdout)
+        self.assertEqual([rung["verdict"] for rung in report["history"]],
+                         ["FAIL_CLOCK_UNAPPLIED", "FAIL_TELEMETRY_UNAVAILABLE"])
+        self.assertIs(report["restore_ok"], True)
+
     def test_failed_write_is_still_followed_by_restore(self):
         baseline = hbm_gate.EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_clock_mhz=1755)
         rc, events, stdout, stderr = self.run_gate(iter([baseline] * 3), write_error=OSError("write failed"))

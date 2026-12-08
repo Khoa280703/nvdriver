@@ -623,8 +623,8 @@ def select_highest_clean_rung(
 
     When `history` is provided by the caller, each completed outcome is appended before
     probing the next rung so partial progress is preserved if a subsequent probe raises.
-    Aborts immediately if `FAIL_THERMAL` or any recorded over-temperature (`thermal_exceeded`)
-    occurs so an overheated card is not stressed further.
+    Aborts immediately on missing telemetry or an over-temperature so the
+    caller can restore the baseline instead of leaving a trial clock active.
     """
     out_history: List[SweepOutcome] = history if history is not None else []
     for ndiv in sorted(set(ladder), reverse=True):
@@ -632,7 +632,7 @@ def select_highest_clean_rung(
         out_history.append(outcome)
         if outcome.verdict == "PASS":
             return ndiv, out_history
-        if outcome.verdict == "FAIL_THERMAL" or outcome.thermal_exceeded:
+        if outcome.verdict in ("FAIL_THERMAL", "FAIL_TELEMETRY_UNAVAILABLE") or outcome.thermal_exceeded:
             return None, out_history
     return None, out_history
 
