@@ -879,9 +879,18 @@ fn the_space_fits_kernel_storage() {
 
 #[test]
 fn quadro_gv100_256mib_bar1_partial_directory_lifecycle() {
+    partial_directory_lifecycle(256 << 20);
+}
+
+#[test]
+fn cmp100_64mib_bar1_partial_directory_lifecycle() {
+    partial_directory_lifecycle(64 << 20);
+}
+
+fn partial_directory_lifecycle(aperture: u64) {
     let plan = v100_plan();
     let inputs = Inputs {
-        aperture: 256 << 20, // 0x1000_0000 (Quadro GV100 / TITAN V PCI BAR1)
+        aperture,
         instance_block: plan.bar1_instance_block(),
         mailbox: true,
     };
@@ -917,14 +926,14 @@ fn quadro_gv100_256mib_bar1_partial_directory_lifecycle() {
     assert_eq!(small_va, 0x8_0000);
     assert_eq!(space.unmap(&mut io, &plan, small_va), Ok(NvStatus::OK));
 
-    // 252 MiB huge-page 1:1 identity map (run_runtime_hold path on 256 MiB BAR1)
+    // Mirror the runtime window, reserving 2 MiB at each edge of the aperture.
     let huge_va = space
         .map(
             &mut io,
             &plan,
             Mapping {
                 address: 0,
-                bytes: 0x0fc0_0000,
+                bytes: aperture - (4 << 20),
                 page: PageSize::Huge,
                 downward: false,
                 read_only: false,
