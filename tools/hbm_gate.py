@@ -3019,9 +3019,10 @@ def main(argv: Sequence[str]) -> int:
             baseline_sample = query_ecc_and_temp_nvidia_smi(smi_id)
             baseline_mhz = baseline_sample.mem_clock_mhz if baseline_sample.available else None
             if baseline_mhz is None or not math.isfinite(baseline_mhz):
-                print("ERROR: initial memory clock unavailable; cannot verify NDIV restoration", file=sys.stderr)
-                return 2
-            if use_per_gpu_map and map_path is not None:
+                baseline_mhz = None
+                probe_error = "initial memory clock unavailable; cannot verify NDIV restoration"
+                print(f"ERROR: {probe_error}", file=sys.stderr)
+            elif use_per_gpu_map and map_path is not None:
                 baseline_map = read_sysfs_ndiv_map(map_path)
                 if baseline_map is None:
                     print(
@@ -3045,7 +3046,7 @@ def main(argv: Sequence[str]) -> int:
                 live_outcome = _probe(None)
                 best = None
                 history = [live_outcome]
-            else:
+            elif probe_error is None:
                 best, _ = select_highest_clean_rung(rungs, _probe, history=history)
         except Exception as exc:
             probe_error = f"{type(exc).__name__}: {exc}"
@@ -3108,6 +3109,8 @@ def main(argv: Sequence[str]) -> int:
     if args.json_out:
         args.json_out.write_text(text + "\n")
     print(text)
+    if not args.no_sysfs and baseline_mhz is None:
+        return 2
     if probe_error is not None or restore_error is not None:
         return 1
     if args.no_sysfs:

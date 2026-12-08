@@ -17,7 +17,7 @@ import hbm_gate
 
 
 class HbmPrewriteTests(unittest.TestCase):
-    def run_gate(self, samples, *, write_error=None, extra_args=()):
+    def run_gate(self, samples, *, write_error=None, extra_args=(), report_path=None):
         with tempfile.TemporaryDirectory() as td:
             param = Path(td) / "ndiv"
             param.write_text("65\n")
@@ -43,7 +43,10 @@ class HbmPrewriteTests(unittest.TestCase):
                   mock.patch.object(hbm_gate.time, "sleep"),
                   contextlib.redirect_stdout(io.StringIO()) as stdout,
                   contextlib.redirect_stderr(io.StringIO()) as stderr):
-                rc = hbm_gate.main(["--arch", "ga100", "--ndiv", "67", *extra_args])
+                args = ["--arch", "ga100", "--ndiv", "67", *extra_args]
+                if report_path is not None:
+                    args.extend(["--json-out", str(report_path)])
+                rc = hbm_gate.main(args)
             self.assertEqual(param.read_text(), "65\n")
             return rc, events, stdout.getvalue(), stderr.getvalue()
 
@@ -73,10 +76,19 @@ class HbmPrewriteTests(unittest.TestCase):
 
     def test_baseline_clock_is_required_before_trying_a_rung(self):
         baseline = hbm_gate.EccSample(sec_total=0, ded_total=0, gpu_temp_c=50)
-        rc, events, _, stderr = self.run_gate(iter([baseline] * 6))
-        self.assertEqual(rc, 2)
-        self.assertEqual(events, ["telemetry"])
-        self.assertIn("cannot verify NDIV restoration", stderr)
+        with tempfile.TemporaryDirectory() as td:
+            report_path = Path(td) / "report.json"
+            report_path.write_text(json.dumps({"recommended_ndiv": 82, "restore_ok": True}))
+            rc, events, stdout, stderr = self.run_gate(iter([baseline]), report_path=report_path)
+            self.assertEqual(rc, 2)
+            self.assertEqual(events, ["telemetry"])
+            self.assertIn("cannot verify NDIV restoration", stderr)
+            report = json.loads(report_path.read_text())
+            self.assertIsNone(report["recommended_ndiv"])
+            self.assertIsNone(report["restore_ok"])
+            self.assertEqual(report["history"], [])
+            self.assertIn("initial memory clock unavailable", report["probe_error"])
+            self.assertEqual(report, json.loads(stdout))
 
     def test_failed_write_is_still_followed_by_restore(self):
         baseline = hbm_gate.EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_clock_mhz=1755)
